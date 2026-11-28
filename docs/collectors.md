@@ -17,7 +17,7 @@ One directory per collector: a `config.yml` plus one or more `fetch_*.py` script
 | `spgrowth/` | SEC EDGAR, yfinance/Finnhub fallbacks | `sp-growth.yml` | `sp100growth/`, `sp500growth/` |
 | `etffundflows/` | yfinance, optional Alpha Vantage | `etf-fund-flows.yml` | `etf-fund-flows/` |
 | `optionswhales/` | Alpaca options | `options-whales.yml` | `options-whales/` |
-| `stockwhales/` | Alpaca stocks | `stock-whales.yml` | `stock-whales/` |
+| `stockwhales/` | Alpaca stocks | `stock-whales.yml` | `stock-whales/` (plus the `stock-whales/sessions/` store the collector reads back; `stockwhales/README.md`) |
 | `supportresistence/` | Alpaca bars | `support-resistence.yml` | `supportresistence/` |
 | `dailynews/` | Finnhub + RSS | `daily-news.yml` | `daily-news/` (news, 7-day lookback, `market_catalysts.json`) |
 | `educationfacts/` | Treasury, BLS, FRED, BEA | `education-facts.yml` | `education/facts.json` |

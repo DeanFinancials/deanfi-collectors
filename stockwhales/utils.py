@@ -10,6 +10,7 @@ Helper functions for:
 - Trade classification and sentiment
 """
 
+import threading
 import time
 from datetime import datetime, timedelta
 from typing import Optional, List, Dict, Tuple, Any
@@ -126,6 +127,24 @@ def get_nyse_trading_days(start_date: datetime, end_date: datetime) -> List[date
         return [d.to_pydatetime() for d in dates]
 
 
+def get_nyse_regular_closes(start_date: datetime, end_date: datetime) -> Dict:
+    """
+    NYSE sessions between the dates mapped to their regular close (aware UTC datetime),
+    including early closes (1pm ET the day after Thanksgiving, Christmas Eve, ...).
+
+    Without pandas_market_calendars: weekdays, closing at 4pm New York time.
+    """
+    from datetime import time as dtime, timezone
+    from zoneinfo import ZoneInfo
+    if HAS_MARKET_CALENDAR:
+        schedule = mcal.get_calendar('NYSE').schedule(start_date=start_date, end_date=end_date)
+        return {index.date(): row['market_close'].to_pydatetime().astimezone(timezone.utc)
+                for index, row in schedule.iterrows()}
+    new_york = ZoneInfo("America/New_York")
+    return {d.date(): datetime.combine(d.date(), dtime(16, 0), tzinfo=new_york).astimezone(timezone.utc)
+            for d in pd.bdate_range(start=start_date, end=end_date)}
+
+
 def get_lookback_start_date(trading_days: int = 5) -> datetime:
     """
     Calculate the start date for a given number of trading days lookback.
@@ -186,34 +205,34 @@ class RateLimiter:
     def __init__(self, max_per_minute: int = 180):
         """
         Initialize rate limiter.
-        
+
         Args:
             max_per_minute: Maximum requests allowed per minute
         """
         self.max_per_minute = max_per_minute
         self.request_times: List[float] = []
-    
+        # Collector threads share one limiter.
+        self._lock = threading.Lock()
+
     def wait_if_needed(self):
         """
         Wait if we're at the rate limit.
-        
-        Blocks until it's safe to make another request.
+
+        Blocks until it's safe to make another request. Thread-safe.
         """
-        now = time.time()
-        
-        # Remove requests older than 60 seconds
-        self.request_times = [t for t in self.request_times if now - t < 60]
-        
-        # If at limit, wait for oldest request to expire
-        if len(self.request_times) >= self.max_per_minute:
-            oldest = min(self.request_times)
-            wait_time = 60 - (now - oldest) + 0.1
-            if wait_time > 0:
-                print(f"Rate limit reached, waiting {wait_time:.1f}s...")
-                time.sleep(wait_time)
-        
-        # Record this request
-        self.request_times.append(time.time())
+        with self._lock:
+            while True:
+                now = time.time()
+                # Remove requests older than 60 seconds
+                self.request_times = [t for t in self.request_times if now - t < 60]
+                if len(self.request_times) < self.max_per_minute:
+                    break
+                wait_time = 60 - (now - min(self.request_times)) + 0.1
+                if wait_time > 0:
+                    print(f"Rate limit reached, waiting {wait_time:.1f}s...")
+                    time.sleep(wait_time)
+            # Record this request
+            self.request_times.append(time.time())
 
 
 # =============================================================================
@@ -362,14 +381,10 @@ def find_optimal_threshold(trades: List[Dict], tiers: List[Dict],
     filtered_trades = trades
     
     for tier in tiers:
-        adjusted_shares = tier['shares'] * multiplier
         adjusted_value = tier['value'] * multiplier
-        
-        # Filter trades that meet this tier's threshold
-        tier_trades = [
-            t for t in trades
-            if t.get('shares', 0) >= adjusted_shares or t.get('value', 0) >= adjusted_value
-        ]
+
+        # Value only: a share count alone let sub-$1M trades of cheap stocks qualify.
+        tier_trades = [t for t in trades if t.get('value', 0) >= adjusted_value]
         
         # If we have <= target_max trades, this tier works
         if len(tier_trades) <= target_max:

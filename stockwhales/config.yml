@@ -7,17 +7,38 @@
 # Data Collection Settings
 # ------------------------
 collection:
-  # Number of trading days to look back (excludes weekends/holidays)
+  # NYSE sessions in the published view. Each session is read forward hourly and kept
+  # in the session store (stockwhales/session_store.py), so the view fills in as the
+  # sessions are collected.
   lookback_trading_days: 5
-  
-  # Fetch limit per ticker request
-  fetch_limit: 10000
+
+  # Session files kept in the store (older ones are deleted)
+  keep_sessions: 10
+
+  # Largest qualifying trades stored per ticker and session. Above thresholds.hard_max
+  # (20 shown) so a canceled trade leaves the next largest to take its place.
+  keep_per_ticker: 25
+
+  # Trades per page (Alpaca maximum 10000)
+  page_limit: 10000
+
+  # Basic plan: SIP data only once it is 15 minutes old
+  sip_delay_minutes: 16
+
+  # Per-run time budgets. Scanning stops at scan_budget_minutes and resumes next run;
+  # direction lookups stop at run_budget_minutes. No request starts after its budget, so a
+  # run overshoots by at most one in-flight request per worker (30s timeout plus up to 60s
+  # of rate-limit wait). Keep run_budget_minutes + 2 + setup and artifact upload below the
+  # workflow's 40-minute job timeout.
+  scan_budget_minutes: 20
+  run_budget_minutes: 28
 
 # Dynamic Threshold Settings
 # --------------------------
-# A trade qualifies as a "whale" if it meets EITHER:
-# - shares >= share threshold, OR
-# - value >= value threshold
+# A trade qualifies as a "whale" when its value >= the tier's value threshold, and it
+# is an ordinary trade (auction, official open/close, average-price, contingent and
+# other non-market prints are excluded; see session_store.EXCLUDED_CONDITIONS).
+# The tier `shares` fields are no longer used for selection.
 #
 # We start at the minimum threshold and step up until we have target_max or fewer trades
 # Never go below minimum thresholds even if no trades are found
@@ -84,6 +105,12 @@ direction:
   # Minimum confidence threshold for high-confidence summaries
   high_confidence_threshold: 80
   
+  # Direction uses the last SIP quote at most this many seconds before the trade
+  quote_lookback_seconds: 10
+
+  # A trade whose quote request fails in this many runs is left UNKNOWN (basis no_quote)
+  max_quote_errors: 3
+
   # Quote position thresholds for direction inference
   near_ask_threshold: 0.7    # >= 70% of spread = near ask
   near_bid_threshold: 0.3    # <= 30% of spread = near bid
@@ -106,8 +133,8 @@ rate_limiting:
   # Maximum requests per minute (set to 180 to have buffer)
   max_requests_per_minute: 180
   
-  # Delay between batches in seconds
-  batch_delay: 0.5
+  # Parallel request threads sharing the rate limit
+  workers: 4
 
 # Exchange Codes Reference
 # ------------------------
