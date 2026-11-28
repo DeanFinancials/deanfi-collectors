@@ -31,7 +31,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Optional, List, Dict, Any, Tuple
-from collections import defaultdict
+from collections import Counter, defaultdict
 
 import requests
 import yaml
@@ -52,9 +52,11 @@ from session_store import (
     compact_trade,
     fetch_window,
     format_ts,
+    is_closing_print,
     is_countable_trade,
     parse_ts,
     recent_sessions,
+    unclassifiable_reason,
 )
 from utils import (
     get_nyse_trading_days,
@@ -209,7 +211,8 @@ def scan_ticker(client: 'AlpacaStockClient', ticker: str, session: SessionFile,
     thresholds.minimum_value. The returned cursor is where the next run should resume:
     the window end when every page was read, else the last trade timestamp read.
     """
-    result = {'ticker': ticker, 'candidates': [], 'cursor': None, 'raw_trades': 0, 'pages': 0, 'finished': False, 'error': False}
+    result = {'ticker': ticker, 'candidates': [], 'closing_prints': [], 'cursor': None, 'raw_trades': 0, 'pages': 0,
+              'finished': False, 'error': False}
     alpaca_ticker = convert_ticker_for_alpaca(ticker)
     if alpaca_ticker is None:
         # Deliberately skipped symbol: mark the session read so it can complete.
@@ -232,6 +235,8 @@ def scan_ticker(client: 'AlpacaStockClient', ticker: str, session: SessionFile,
         result['pages'] += 1
         result['raw_trades'] += len(trades)
         for trade in trades:
+            if is_closing_print(trade):
+                result['closing_prints'].append(trade)
             value = (trade.get('s') or 0) * (trade.get('p') or 0)
             if value >= min_value and is_countable_trade(trade):
                 result['candidates'].append(compact_trade(trade, value))
@@ -265,12 +270,26 @@ def trade_record(ticker: str, stored: Dict) -> Dict:
         'tape': stored.get('z', ''),
         'direction': direction,
         'direction_confidence': stored.get('conf', 0),
+        'direction_basis': stored.get('basis'),
         '_stored': stored,
     }
 
 
-def resolve_direction(client: 'AlpacaStockClient', ticker: str, stored: Dict, config: Dict) -> bool:
-    """Classify a stored trade against the quote in force when it printed. Returns False on a failed request."""
+def resolve_direction(client: 'AlpacaStockClient', ticker: str, stored: Dict, config: Dict,
+                      closing_price: Optional[float] = None) -> bool:
+    """
+    Classify a stored trade against the quote in force when it printed. Returns False on a failed request.
+
+    Sets stored 'basis': 'quote' (labelled from a quote), 'no_quote' (no quote within the
+    lookback), or the session_store.unclassifiable_reason for late reports and prints at the
+    closing auction price, which are left UNKNOWN without a quote request.
+    """
+    reason = unclassifiable_reason(stored, closing_price)
+    if reason:
+        stored['dir'] = 'UNKNOWN'
+        stored['conf'] = 0
+        stored['basis'] = reason
+        return True
     alpaca_ticker = convert_ticker_for_alpaca(ticker)
     direction_config = config.get('direction', {})
     quote, ok = client.get_quote_at(alpaca_ticker, parse_ts(stored['t']), direction_config.get('quote_lookback_seconds', 10))
@@ -285,6 +304,7 @@ def resolve_direction(client: 'AlpacaStockClient', ticker: str, stored: Dict, co
     )
     stored['dir'] = info['direction']
     stored['conf'] = info['confidence']
+    stored['basis'] = 'quote' if quote else 'no_quote'
     return True
 
 
@@ -353,8 +373,9 @@ def generate_readme_section(config: Dict) -> Dict:
             "is_dark_pool": "True if trade executed on dark pool (Exchange D)",
             "exchange": "Exchange code where trade occurred",
             "tape": "Tape indicator (A=NYSE, B=NYSE Arca/regional, C=NASDAQ)",
-            "direction": "Inferred trade direction (BUY/SELL/NEUTRAL)",
+            "direction": "Inferred trade direction (BUY/SELL/NEUTRAL, or UNKNOWN when no quote can classify it)",
             "direction_confidence": "Confidence percentage (0-95%) of direction inference",
+            "direction_basis": "quote = labelled from the last SIP quote at most quote_lookback_seconds before the trade; UNKNOWN trades: closing_price = extended-hours print at the closing auction price, late_report = reported out of sequence or late (Z/U/L), no_quote = no quote in the lookback",
             "tier": "Size classification (notable/large/whale/mega_whale)",
             "effective_threshold": "The dynamic threshold applied to this ticker"
         },
@@ -362,6 +383,7 @@ def generate_readme_section(config: Dict) -> Dict:
             "BUY": "Trade executed at/above ask - aggressive buyer lifted offer",
             "SELL": "Trade executed at/below bid - aggressive seller hit bid",
             "NEUTRAL": "Trade at midpoint - direction unclear",
+            "UNKNOWN": "No valid quote to classify against (see direction_basis); counted as neutral",
             "buy_sell_ratio": "Ratio > 1 = bullish bias, < 1 = bearish bias"
         },
         "dark_pool_context": config['interpretation']['dark_pool_context'],
@@ -667,6 +689,7 @@ def build_trades_json(all_trades: Dict[str, List[Dict]],
                 "is_dark_pool": t.get('is_dark_pool'),
                 "direction": t.get('direction'),
                 "direction_confidence": t.get('direction_confidence'),
+                "direction_basis": t.get('direction_basis'),
                 "tier": t.get('tier_label', t.get('tier'))
             }
             compact_trades.append(compact_trade)
@@ -769,6 +792,8 @@ def collect_whale_trades(tickers: List[str], config: Dict, store: SessionStore,
                 result = future.result()
                 ticker_session = session.ticker(result['ticker'])
                 ticker_session.add_trades(result['candidates'], keep_per_ticker)
+                for trade in result['closing_prints']:
+                    ticker_session.note_closing_print(trade)
                 if result['cursor']:
                     ticker_session.covered_through = result['cursor']
                 raw_trades += result['raw_trades']
@@ -791,9 +816,13 @@ def collect_whale_trades(tickers: List[str], config: Dict, store: SessionStore,
     all_trades = {}
     ticker_thresholds = {}
     for ticker in tickers:
-        records = [trade_record(ticker, stored)
-                   for d in view
-                   for stored in session_files[d].tickers.get(ticker, TickerSession()).trades]
+        records = []
+        for d in view:
+            ticker_session = session_files[d].tickers.get(ticker, TickerSession())
+            for stored in ticker_session.trades:
+                record = trade_record(ticker, stored)
+                record['_closing_price'] = ticker_session.closing_price
+                records.append(record)
         if not records:
             continue
         threshold, selected = apply_dynamic_threshold(records, ticker, config)
@@ -802,22 +831,26 @@ def collect_whale_trades(tickers: List[str], config: Dict, store: SessionStore,
             ticker_thresholds[ticker] = threshold
 
     # 3. Directions for selected trades that do not have one yet.
-    pending = [(ticker, record['_stored']) for ticker, records in all_trades.items()
+    # Trades are read in time order, so a print after the close was read after the
+    # closing auction print and its session's closing price is already known.
+    pending = [(ticker, record['_stored'], record['_closing_price']) for ticker, records in all_trades.items()
                for record in records if not record['_stored'].get('dir')]
     pending.sort(key=lambda item: item[1].get('v', 0), reverse=True)
     resolved = 0
-    for ticker, stored in pending:
+    for ticker, stored, closing_price in pending:
         if time.monotonic() >= run_deadline:
             break
-        if resolve_direction(client, ticker, stored, config):
+        if resolve_direction(client, ticker, stored, config, closing_price):
             resolved += 1
     for session in session_files.values():
         store.save(session)
     for records in all_trades.values():
         for record in records:
             stored = record.pop('_stored')
+            record.pop('_closing_price', None)
             record['direction'] = stored.get('dir') or 'UNKNOWN'
             record['direction_confidence'] = stored.get('conf', 0)
+            record['direction_basis'] = stored.get('basis')
 
     store.prune(trading_days[-collection.get('keep_sessions', 10):])
 
@@ -843,6 +876,10 @@ def collect_whale_trades(tickers: List[str], config: Dict, store: SessionStore,
         "pages_read": pages,
         "total_whale_trades": total_selected,
         "direction_pending": len(pending) - resolved,
+        # Selected trades left UNKNOWN, by direction_basis (closing_price, late_report, no_quote).
+        "direction_unknown": dict(sorted(Counter(
+            r['direction_basis'] for records in all_trades.values() for r in records
+            if r['direction'] == 'UNKNOWN' and r.get('direction_basis')).items())),
         "minimum_value_threshold": config['thresholds']['minimum_value'],
         "excluded_trade_conditions": sorted(EXCLUDED_CONDITIONS),
     }

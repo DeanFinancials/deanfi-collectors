@@ -100,13 +100,44 @@ def test_store_round_trip_and_prune(tmp_path):
     session = store_mod.SessionFile(date(2026, 11, 27))
     session.ticker("AAPL").add_trades([store_mod.compact_trade(raw(7), 5_000_000)], keep=20)
     session.ticker("AAPL").covered_through = "2026-11-27T20:00:00.000000Z"
+    session.ticker("AAPL").note_closing_print(raw(8, 300_000, 278.5, conditions=(" ", "6")))
     store.save(session)
     store.save(store_mod.SessionFile(date(2026, 11, 10)))
 
     loaded = store.load(date(2026, 11, 27))
     assert loaded.tickers["AAPL"].trades[0]["i"] == 7
     assert loaded.tickers["AAPL"].covered_through == "2026-11-27T20:00:00.000000Z"
+    assert loaded.tickers["AAPL"].closing_price == 278.5
 
     removed = store.prune([date(2026, 11, 27)])
     assert [p.name for p in removed] == ["2026-11-10.json"]
     assert store.load(date(2026, 11, 30)).tickers == {}
+
+
+def test_largest_closing_print_is_the_closing_auction():
+    # KEYS Nov 24: a 91-share closing print on Cboe EDGX before the 292,190-share NYSE auction.
+    ts = store_mod.TickerSession()
+    assert ts.closing_price is None
+    ts.note_closing_print(raw(1, 91, 272.24, conditions=(" ", "6", "X"), x="T"))
+    ts.note_closing_print(raw(2, 292_190, 272.22, conditions=(" ", "6"), x="N"))
+    ts.note_closing_print(raw(3, 100, 272.18, conditions=(" ", "6"), x="P"))
+    ts.note_closing_print(None)
+    assert ts.closing_price == 272.22
+    assert store_mod.is_closing_print(raw(2, conditions=(" ", "6")))
+    assert not store_mod.is_closing_print(raw(2, conditions=(" ", "M")))
+
+
+def test_unclassifiable_reason():
+    close = 317.1
+    # JPM Nov 24: after-hours dark prints at the 317.10 closing auction price.
+    assert store_mod.unclassifiable_reason(raw(1, price=317.1, conditions=(" ", "T")), close) == "closing_price"
+    assert store_mod.unclassifiable_reason(raw(1, price=317.1, conditions=(" ", "U")), close) == "closing_price"
+    # Late reports: the timestamp is the report time, not the execution time.
+    for code in ("Z", "U", "L"):
+        assert store_mod.unclassifiable_reason(raw(1, price=316.0, conditions=(" ", code)), close) == "late_report"
+        assert store_mod.unclassifiable_reason(raw(1, price=316.0, conditions=(" ", code)), None) == "late_report"
+    # Classifiable: an after-hours trade away from the close, a regular-hours trade at the close
+    # price, and a Form T trade when the close is not known.
+    assert store_mod.unclassifiable_reason(raw(1, price=318.0, conditions=(" ", "T")), close) is None
+    assert store_mod.unclassifiable_reason(raw(1, price=317.1, conditions=(" ", "F")), close) is None
+    assert store_mod.unclassifiable_reason(raw(1, price=317.1, conditions=(" ", "T")), None) is None

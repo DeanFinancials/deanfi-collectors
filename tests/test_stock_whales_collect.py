@@ -38,6 +38,8 @@ TRADES = {
         trade(2, 858_809, 322.96, "2026-11-27T18:00:36.8Z", ("6",), x="N"),       # closing auction
         trade(3, 858_809, 322.96, "2026-11-27T21:00:00.0Z", ("M",), x="N"),       # official close report
         trade(4, 2_000, 322.0, "2026-11-27T15:30:00.0Z"),                         # $644K, under $1M
+        trade(5, 10_000, 322.96, "2026-11-27T21:30:00.0Z", (" ", "T")),           # $3.23M at the close, after hours
+        trade(6, 5_000, 322.5, "2026-11-27T19:00:00.0Z", (" ", "Z")),             # $1.61M late report
     ],
     "AAPL": [
         trade(9, 10_000, 358.0, "2026-11-27T16:00:00.0Z"),                        # $3.58M at the bid -> SELL
@@ -81,9 +83,17 @@ def test_collect_excludes_auction_prints_and_classifies_against_quotes(monkeypat
     client = FakeClient()
     (all_trades, _, metadata), store = run(monkeypatch, tmp_path, client)
 
-    assert [(t["value"], t["direction"]) for t in all_trades["JPM"]] == [(6_440_000.0, "BUY")]
+    jpm = sorted(all_trades["JPM"], key=lambda t: -t["value"])
+    assert [(t["value"], t["direction"], t["direction_basis"]) for t in jpm] == [
+        (6_440_000.0, "BUY", "quote"),
+        (3_229_600.0, "UNKNOWN", "closing_price"),
+        (1_612_500.0, "UNKNOWN", "late_report"),
+    ]
     assert [(t["value"], t["direction"]) for t in all_trades["AAPL"]] == [(3_580_000.0, "SELL")]
-    assert "_stored" not in all_trades["JPM"][0]
+    assert "_stored" not in jpm[0] and "_closing_price" not in jpm[0]
+    # Only the two classifiable trades cost a quote request.
+    assert client.quote_requests == 2
+    assert metadata["direction_unknown"] == {"closing_price": 1, "late_report": 1}
 
     # All five sessions were read to the end (the older ones had no qualifying trades).
     assert metadata["lookback_start"] == "2026-11-20"
@@ -97,6 +107,7 @@ def test_collect_excludes_auction_prints_and_classifies_against_quotes(monkeypat
     session = store.load(SESSION)
     assert session.tickers["JPM"].covered_through == "2026-11-28T01:00:00.000000Z"
     assert session.tickers["JPM"].trades[0]["dir"] == "BUY"
+    assert session.tickers["JPM"].closing_price == 322.96
 
 
 def test_second_run_reads_nothing_new_and_reuses_stored_directions(monkeypatch, tmp_path):
@@ -106,7 +117,7 @@ def test_second_run_reads_nothing_new_and_reuses_stored_directions(monkeypatch, 
 
     assert client.trade_requests == []
     assert client.quote_requests == 0
-    assert all_trades["JPM"][0]["direction"] == "BUY"
+    assert max(all_trades["JPM"], key=lambda t: t["value"])["direction"] == "BUY"
     assert metadata["total_raw_trades_scanned"] == 0
 
 
@@ -124,4 +135,4 @@ def test_partly_read_older_sessions_stay_out_of_the_view(monkeypatch, tmp_path):
     assert metadata["trading_days"] == 1
     assert [s["date"] for s in metadata["sessions"] if s["in_view"]] == ["2026-11-27"]
     assert metadata["tickers_skipped"] == 2
-    assert all_trades["JPM"][0]["direction"] == "BUY"
+    assert max(all_trades["JPM"], key=lambda t: t["value"])["direction"] == "BUY"

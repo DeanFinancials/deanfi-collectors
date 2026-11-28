@@ -36,11 +36,43 @@ SESSION_CLOSE_ET = time(20, 0)
 #   X                 cross trade
 EXCLUDED_CONDITIONS = frozenset({"O", "Q", "5", "6", "M", "9", "W", "B", "4", "7", "V", "P", "C", "N", "R", "H", "X"})
 
+# Closing prints ("Market Center Closing Trade" / "Closing Prints"). The largest one in a
+# session is the listing market's closing auction.
+CLOSING_PRINT_CONDITION = "6"
+
+# Kept trades that no quote can classify (TickerSession direction "basis"):
+#   Z, U, L     reported late (sold out of sequence, extended-hours sold out of sequence,
+#               sold last). Alpaca gives only the report timestamp, so the quote at that
+#               time is not the quote the trade executed against.
+#   T, U at the closing auction price
+#               trades done at the close (benchmark/guaranteed-close facilitation) and
+#               reported after it. The auction set the price, not a bid or an offer.
+LATE_REPORT_CONDITIONS = frozenset({"Z", "U", "L"})
+EXTENDED_HOURS_CONDITIONS = frozenset({"T", "U"})
+
 
 def is_countable_trade(trade: Dict) -> bool:
     """True when a raw Alpaca trade is an ordinary trade at the market."""
     conditions = trade.get("c") or []
     return not any(code.strip() in EXCLUDED_CONDITIONS for code in conditions if code)
+
+
+def _codes(trade: Dict) -> set:
+    return {code.strip() for code in trade.get("c") or [] if code and code.strip()}
+
+
+def is_closing_print(trade: Dict) -> bool:
+    return CLOSING_PRINT_CONDITION in _codes(trade)
+
+
+def unclassifiable_reason(trade: Dict, closing_price: Optional[float]) -> Optional[str]:
+    """Why a stored trade cannot be labelled buy/sell from a quote, or None when it can."""
+    codes = _codes(trade)
+    if closing_price is not None and codes & EXTENDED_HOURS_CONDITIONS and trade.get("p") == closing_price:
+        return "closing_price"
+    if codes & LATE_REPORT_CONDITIONS:
+        return "late_report"
+    return None
 
 
 def session_window(session_date: date) -> tuple:
@@ -92,9 +124,21 @@ def trade_key(trade: Dict) -> tuple:
 class TickerSession:
     """One ticker's cursor and largest qualifying trades for one session."""
 
-    def __init__(self, covered_through: Optional[str] = None, trades: Optional[List[Dict]] = None):
+    def __init__(self, covered_through: Optional[str] = None, trades: Optional[List[Dict]] = None,
+                 close: Optional[Dict] = None):
         self.covered_through = covered_through
         self.trades = list(trades or [])
+        # Largest closing print read so far ({"p", "s", "t"}): the closing auction.
+        self.close = close
+
+    def note_closing_print(self, trade: Optional[Dict]) -> None:
+        """Keep the largest closing print; it is the listing market's auction."""
+        if trade and (self.close is None or (trade.get("s") or 0) > (self.close.get("s") or 0)):
+            self.close = {"p": trade.get("p"), "s": trade.get("s"), "t": trade.get("t")}
+
+    @property
+    def closing_price(self) -> Optional[float]:
+        return self.close.get("p") if self.close else None
 
     def add_trades(self, candidates: Iterable[Dict], keep: int) -> None:
         """Merge candidates, drop duplicates by trade id, keep the `keep` largest by value."""
@@ -106,7 +150,7 @@ class TickerSession:
         self.trades = heapq.nlargest(keep, merged.values(), key=lambda t: t.get("v", 0))
 
     def to_json(self) -> Dict:
-        return {"covered_through": self.covered_through, "trades": self.trades}
+        return {"covered_through": self.covered_through, "close": self.close, "trades": self.trades}
 
 
 class SessionFile:
@@ -146,7 +190,7 @@ class SessionFile:
     @classmethod
     def from_json(cls, data: Dict) -> "SessionFile":
         tickers = {
-            symbol: TickerSession(entry.get("covered_through"), entry.get("trades"))
+            symbol: TickerSession(entry.get("covered_through"), entry.get("trades"), entry.get("close"))
             for symbol, entry in (data.get("tickers") or {}).items()
         }
         return cls(date.fromisoformat(data["session_date"]), tickers)

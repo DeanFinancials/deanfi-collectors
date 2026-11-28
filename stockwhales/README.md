@@ -147,6 +147,7 @@ Per-ticker whale trades with details:
           "is_dark_pool": true,
           "direction": "BUY",
           "direction_confidence": 95,
+          "direction_basis": "quote",
           "tier": "Whale"
         }
       ]
@@ -177,7 +178,7 @@ In Alpaca's data feed, Exchange code `D` indicates **FINRA ADF** (Alternative Di
 
 ## Direction Inference (Lee-Ready Algorithm)
 
-Trade direction is inferred by comparing the trade price to the bid/ask spread:
+Trade direction is inferred by comparing the trade price to the last SIP quote at most `direction.quote_lookback_seconds` (10s) before the trade:
 
 | Position | Confidence | Interpretation |
 |----------|------------|----------------|
@@ -186,6 +187,18 @@ Trade direction is inferred by comparing the trade price to the bid/ask spread:
 | Near ASK (70-99%) | 50-95% | Likely BUY |
 | Near BID (1-30%) | 50-95% | Likely SELL |
 | Midpoint (30-70%) | 50% | Direction unclear |
+
+### Trades left UNKNOWN
+
+Some trades have no valid quote to compare against. They get direction `UNKNOWN` (confidence 0, counted as neutral) and a `direction_basis` saying why; `metadata.direction_unknown` counts them by basis. Labelled trades have basis `quote`.
+
+| `direction_basis` | Trade | Why no quote applies |
+|---|---|---|
+| `closing_price` | Extended-hours print (`T` or `U`) at exactly the session's closing auction price | Trades done at the close and reported after it, mostly dark (`D`). The auction set the price, so the post-close quote says nothing about the aggressor. The closing price is the largest closing print (`6`) read for that ticker and session (`close` in the session file). |
+| `late_report` | Reported out of sequence or late (`Z`, `U`, `L`) | Alpaca gives only the report time. The trade executed earlier, so the quote at the report time is not the one it traded against. |
+| `no_quote` | No quote in the 10s before the trade | Thin extended-hours quoting. A wider lookback would label trades against stale quotes. |
+
+`closing_price` and `late_report` trades cost no quote request.
 
 ### High Confidence Threshold
 
@@ -208,6 +221,7 @@ Dynamic Threshold Selection across the sessions in view
        │
        ▼
 Direction Inference: /v2/stocks/{symbol}/quotes, last quote ≤10s before each selected trade
+(late reports and post-close prints at the closing auction price stay UNKNOWN, no request)
        │
        ▼
    [Split Output]
