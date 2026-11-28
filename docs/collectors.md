@@ -15,7 +15,7 @@ One directory per collector: a `config.yml` plus one or more `fetch_*.py` script
 | `earningscalendar/` | Finnhub | `earnings-calendar.yml` | `earnings-calendar/` |
 | `earningssurprises/` | Finnhub | `earnings-surprises.yml` | `earnings-surprises/` |
 | `spgrowth/` | SEC EDGAR, yfinance/Finnhub fallbacks | `sp-growth.yml` | `sp100growth/`, `sp500growth/` |
-| `etffundflows/` | yfinance, optional Alpha Vantage | `etf-fund-flows.yml` | `etf-fund-flows/` |
+| `etffundflows/` | ETFIQ (etfiq.com) flow files | `etf-fund-flows.yml` | `etf-fund-flows/` (`etf_flows_latest.json`, `etf_flows_history.json`, `daily/YYYY-MM-DD.json`) |
 | `optionswhales/` | Alpaca options | `options-whales.yml` | `options-whales/` |
 | `stockwhales/` | Alpaca stocks | `stock-whales.yml` | `stock-whales/` (plus the `stock-whales/sessions/` store the collector reads back; `stockwhales/README.md`) |
 | `supportresistence/` | Alpaca bars | `support-resistence.yml` | `supportresistence/` |
@@ -38,8 +38,6 @@ Collector READMEs with dataset detail: `consumercredit/README.md`, `etffundflows
 | `market_sessions.py` | `last_completed_sessions(n, now_utc)`: the last n NYSE sessions whose close has passed, with open and close in UTC (pandas_market_calendars, so holidays and early closes count). Used by `optionswhales/` for its lookback window. |
 | `redact.py` | `redact_secrets`: strips `api_key`/`apikey`/`token` values from text before it is printed or logged. |
 | `fred_client.py`, `economy_indicators.py`, `economy_compute.py`, `economy_io.py` | FRED client, indicator definitions, percentile grading and JSON I/O for the economy collectors. |
-
-`organized_etf_list.csv` at the repo root is the ETF universe for `etffundflows/`.
 
 ## Running a collector locally
 

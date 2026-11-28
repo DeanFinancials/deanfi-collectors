@@ -11,7 +11,7 @@ Cron is UTC. ET equivalents drift by an hour with daylight saving time unless no
 | `market-data-intraday.yml` | `7,22,37,52 8-21 * * 1-5` plus self-dispatched handoffs and the deanfi-workers `deanfi-actions-backstop` restart check (every 15 min, weekdays 12:00–21:45 UTC) | every 15 min, weekdays 08:00–17:00 ET (DST-safe) | 12 (+15 timer job, +10 rescue job) | advance-decline, major-indexes, meanreversion, implied-volatility |
 | `market-data-close.yml` | `20 21 * * 1-5` | 4:20pm EST / 5:20pm EDT | 15 | same four sections, after the close |
 | `economy-indicators.yml` | `0 14 * * 1-5`, `0 17 * * 1-5` | 9am & 12pm EST / 10am & 1pm EDT | 10 | economy-breadth, consumer-credit, housing-affordability |
-| `etf-fund-flows.yml` | `45 21 * * 1-5` | after the close | 15 | etf-fund-flows |
+| `etf-fund-flows.yml` | `0 1 * * 2-6`, `30 3 * * *` | 9pm and 11:30pm EDT / 8pm and 10:30pm EST; the 03:30 UTC run also catches weekend and late ETFIQ editions | 15 | etf-fund-flows |
 | `daily-news.yml` | `30 22 * * 1-5` | after the close (often starts hours late) | 15 | daily-news, then dispatches deanfi-data combine-daily-snapshots.yml (manual runs only with `dispatch_combine`) |
 | `analyst-trends.yml` | `0 2 * * 2-6`, `0 3 * * 2-6` | weeknights 10pm ET (DST-gated) | 5 gate + 10 | analyst-trends |
 | `earnings-calendar.yml` | `45 3 * * 2-6` | weeknights | 20 | earnings-calendar |
@@ -24,7 +24,7 @@ Cron is UTC. ET equivalents drift by an hour with daylight saving time unless no
 | `gsc-topics.yml` | `15 4 * * 1,4` | Sun and Wed nights | 10 | education/topics.json |
 | `ci.yml` | none (every push and pull request) | n/a | 15 | nothing: runs `python3 -m pytest -q`, `python3 -m pytest -q dailynews/tests` and `node --test scheduler/next-run.test.mjs` |
 
-All workflows except `ci.yml` also accept `workflow_dispatch`. Notable inputs: `sp-growth.yml` (`universe`: both, sp100-only, sp500-only), `etf-fund-flows.yml` (`mode`: test or full; only scheduled and `full` runs publish; `tickers` for test mode, comma-separated symbols of letters, digits, `.` and `-`), `options-whales.yml` (`lookback_days`: 1–60 trading days; `test_mode`), `stock-whales.yml` (`test_mode`; test runs do not publish), `daily-news.yml` (`weekly_override` forces weekly-wrap mode, 5 catalysts). Pushes that touch the market collectors, their guards or the workflow files also trigger `market-data-intraday.yml` and `market-data-close.yml`, both on main only (see each file's `push.paths`).
+All workflows except `ci.yml` also accept `workflow_dispatch`. Notable inputs: `sp-growth.yml` (`universe`: both, sp100-only, sp500-only), `etf-fund-flows.yml` (`mode`: test or full; only scheduled and `full` runs publish), `options-whales.yml` (`lookback_days`: 1–60 trading days; `test_mode`), `stock-whales.yml` (`test_mode`; test runs do not publish), `daily-news.yml` (`weekly_override` forces weekly-wrap mode, 5 catalysts). Pushes that touch the market collectors, their guards or the workflow files also trigger `market-data-intraday.yml` and `market-data-close.yml`, both on main only (see each file's `push.paths`).
 
 ## Secrets and variables
 
@@ -36,7 +36,7 @@ Set in **Settings → Secrets and variables → Actions**.
 | `FINNHUB_API_KEY` | `daily-news.yml`, `analyst-trends.yml`, `earnings-calendar.yml`, `earnings-surprises.yml`, `sp-growth.yml` |
 | `FRED_API_KEY` | `economy-indicators.yml`, `education-facts.yml` |
 | `ALPACA_API_KEY`, `ALPACA_API_SECRET` | `options-whales.yml`, `stock-whales.yml`, `support-resistence.yml` |
-| `ALPHA_VANTAGE_API_KEY` | `etf-fund-flows.yml` (optional AUM fallback), `sp-growth.yml` (optional annual revenue/EPS fallback) |
+| `ALPHA_VANTAGE_API_KEY` | `sp-growth.yml` (optional annual revenue/EPS fallback) |
 | `FMP_API_KEY` | `sp-growth.yml` (optional annual revenue/EPS fallback; free tier is 250 calls/day) |
 | `BLS_API_KEY`, `BEA_API_KEY` | `education-facts.yml` (BEA optional) |
 | `GSC_CLIENT_ID`, `GSC_CLIENT_SECRET`, `GSC_REFRESH_TOKEN` | `gsc-topics.yml` (OAuth 2.0) |

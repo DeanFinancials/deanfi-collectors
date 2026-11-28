@@ -1,9 +1,9 @@
 """A failed ETF fund flows generation publishes nothing and fails the job.
 
-The collector upserts into month files seeded from deanfi-data, so a crash can
-leave a half-written file in etffundflows/output/. Publishing after a failure
-would push that file (and a fresh data_freshness timestamp) over the last good
-copy.
+A crash part-way through writing can leave a partial file in
+etffundflows/output/. Publishing after a failure would push that file (and a
+fresh data_freshness timestamp) over the last good copy. A run whose ETFIQ
+edition is not new writes nothing, so it must not refresh freshness either.
 """
 
 import json
@@ -11,6 +11,7 @@ import re
 import subprocess
 from pathlib import Path
 
+import pytest
 import yaml
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -59,35 +60,83 @@ def _git(cwd, *args):
     subprocess.run(["git", *args], cwd=cwd, check=True, capture_output=True)
 
 
-def _freshness_after_copy(tmp_path, output_text):
-    """Run the workflow's copy + freshness steps against a throwaway data repo."""
+def _freshness_after_copy(tmp_path, outputs):
+    """Run the workflow's copy + freshness steps against a throwaway data repo.
+
+    outputs maps paths under etffundflows/output/ to their text.
+    """
     steps = {s.get("name"): s for s in _steps()}
     data = tmp_path / "data-cache"
-    (data / "etf-fund-flows").mkdir(parents=True)
-    month = data / "etf-fund-flows" / "etf_fund_flows_2026-11.json"
-    month.write_text('{"data": {"SPY": {"daily": []}}}')
+    (data / "etf-fund-flows" / "daily").mkdir(parents=True)
+    (data / "etf-fund-flows" / "etf_flows_latest.json").write_text(PUBLISHED)
+    (data / "etf-fund-flows" / "daily" / "2026-11-24.json").write_text(PUBLISHED)
     (data / "data_freshness.json").write_text(
-        json.dumps({"sections": {"etf-fund-flows": {"last_updated": "2026-11-17T21:50:00Z"}}}))
+        json.dumps({"sections": {"etf-fund-flows": {"last_updated": "2026-11-25T03:30:00Z"}}}))
     _git(data, "init", "-q")
     _git(data, "-c", "user.name=t", "-c", "user.email=t@t", "add", ".")
     _git(data, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "seed")
 
     out = tmp_path / "etffundflows" / "output"
     out.mkdir(parents=True)
-    (out / month.name).write_text(output_text)
+    for rel, text in outputs.items():
+        (out / rel).parent.mkdir(parents=True, exist_ok=True)
+        (out / rel).write_text(text)
 
     for name in ("Copy to data repo", "Update data freshness"):
         subprocess.run(["bash", "-e", "-c", steps[name]["run"]], cwd=tmp_path, check=True,
                        capture_output=True)
-    return json.loads((data / "data_freshness.json").read_text())["sections"]["etf-fund-flows"]
+    section = json.loads((data / "data_freshness.json").read_text())["sections"]["etf-fund-flows"]
+    return section, data / "etf-fund-flows"
 
 
-def test_unchanged_seeded_files_do_not_refresh_freshness(tmp_path):
-    """The output dir always holds the seeded files, so their presence is not new data."""
-    section = _freshness_after_copy(tmp_path, '{"data": {"SPY": {"daily": []}}}')
-    assert section["last_updated"] == "2026-11-17T21:50:00Z"
+def _copy_result(tmp_path, outputs):
+    """Run only the copy step; return its exit code and the data-cache section's files."""
+    steps = {s.get("name"): s for s in _steps()}
+    section = tmp_path / "data-cache" / "etf-fund-flows"
+    (section / "daily").mkdir(parents=True)
+    (section / "etf_flows_latest.json").write_text(PUBLISHED)
+    out = tmp_path / "etffundflows" / "output"
+    out.mkdir(parents=True)
+    for rel, text in outputs.items():
+        (out / rel).parent.mkdir(parents=True, exist_ok=True)
+        (out / rel).write_text(text)
+    result = subprocess.run(["bash", "-e", "-c", steps["Copy to data repo"]["run"]], cwd=tmp_path,
+                            capture_output=True, text=True)
+    files = {p.relative_to(section).as_posix(): p.read_text() for p in section.rglob("*") if p.is_file()}
+    return result.returncode, files
 
 
-def test_new_session_refreshes_freshness(tmp_path):
-    section = _freshness_after_copy(tmp_path, '{"data": {"SPY": {"daily": [{"date": "2026-11-18"}]}}}')
-    assert section["last_updated"] != "2026-11-17T21:50:00Z"
+PUBLISHED = '{"meta": {"as_of": "2026-11-24"}}'
+NEW = '{"meta": {"as_of": "2026-11-25"}}'
+
+
+def test_edition_not_new_copies_nothing_and_keeps_freshness(tmp_path):
+    """The collector writes nothing when ETFIQ's edition is not newer."""
+    section, published = _freshness_after_copy(tmp_path, {})
+    assert section["last_updated"] == "2026-11-25T03:30:00Z"
+    assert (published / "etf_flows_latest.json").read_text() == PUBLISHED
+
+
+@pytest.mark.parametrize("missing", ["etf_flows_history.json", "daily/2026-11-25.json"])
+def test_new_edition_missing_a_file_fails_the_copy_and_changes_nothing(tmp_path, missing):
+    outputs = {"etf_flows_latest.json": NEW, "etf_flows_history.json": "{}", "daily/2026-11-25.json": NEW}
+    del outputs[missing]
+    code, files = _copy_result(tmp_path, outputs)
+    assert code != 0
+    assert files == {"etf_flows_latest.json": PUBLISHED}
+
+
+def test_bad_as_of_in_latest_fails_the_copy(tmp_path):
+    bad = '{"meta": {"as_of": "../../x"}}'
+    code, files = _copy_result(tmp_path, {"etf_flows_latest.json": bad, "etf_flows_history.json": "{}"})
+    assert code != 0
+    assert files == {"etf_flows_latest.json": PUBLISHED}
+
+
+def test_new_edition_is_copied_with_its_archive_and_refreshes_freshness(tmp_path):
+    section, published = _freshness_after_copy(tmp_path, {
+        "etf_flows_latest.json": NEW, "etf_flows_history.json": "{}", "daily/2026-11-25.json": NEW})
+    assert section["last_updated"] != "2026-11-25T03:30:00Z"
+    assert (published / "etf_flows_latest.json").read_text() == NEW
+    assert (published / "daily" / "2026-11-25.json").read_text() == NEW
+    assert (published / "daily" / "2026-11-24.json").read_text() == PUBLISHED

@@ -1,10 +1,10 @@
 """Regression: API keys must never reach collector logs or error messages.
 
 A requests exception's message includes the prepared URL. When a key travels
-as a query parameter (Finnhub ``token``, Alpha Vantage ``apikey``, FRED
-``api_key``) and a handler prints ``{e}``, a network or HTTP error writes the
-key to the workflow log. Finnhub keys now travel in the X-Finnhub-Token header;
-FRED and Alpha Vantage only accept query params, so their errors are redacted.
+as a query parameter (Finnhub ``token``, FRED ``api_key``) and a handler
+prints ``{e}``, a network or HTTP error writes the key to the workflow log.
+Finnhub keys now travel in the X-Finnhub-Token header; FRED only accepts query
+params, so its errors are redacted.
 
 Every test mocks the HTTP call; no network.
 """
@@ -155,27 +155,6 @@ def test_finnhub_key_sent_in_header_not_url(monkeypatch, capsys, name):
     for c in calls:
         assert KEY not in c["url"]
         assert c["headers"].get("X-Finnhub-Token") == KEY
-
-
-# --- Alpha Vantage (etffundflows) ---------------------------------------------------
-
-
-@pytest.mark.parametrize(
-    "fake",
-    [
-        lambda calls: _raising_get(requests.ConnectionError, calls),
-        lambda calls: _raising_get(requests.Timeout, calls),
-    ],
-    ids=["ConnectionError", "Timeout"],
-)
-def test_alphavantage_errors_never_log_the_key(monkeypatch, capsys, caplog, fake):
-    m = _load("etffundflows", "fetch_etf_fund_flows")
-    calls = []
-    monkeypatch.setattr(m.requests, "get", fake(calls))
-
-    assert m.alphavantage_etf_profile("SPY", KEY, 5) is None
-    assert calls and KEY in calls[0]["url"]  # AV only takes the key as a query param
-    _assert_no_key(capsys, caplog)
 
 
 # --- FRED client and the economy collectors' top-level handlers ---------------------

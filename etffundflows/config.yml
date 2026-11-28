@@ -1,78 +1,208 @@
 # ============================================================================
-# ETF Fund Flows Collector Configuration
+# ETF Fund Flows Collector Configuration (source: ETFIQ, etfiq.com)
 # ============================================================================
+# Methodology, field meanings and the barometer rationale: README.md.
 
-universe:
-  # CSV maintained in repo root
-  csv_path: "../organized_etf_list.csv"
-
-  # Column names in the CSV
-  columns:
-    ticker: "Ticker"
-    asset_class: "Asset Class"
-    category: "Category"
-    subcategory: "Subcategory"
-    notes: "Notes"
-
-  # Optional: exclude tickers (e.g., delisted)
-  exclude_tickers: []
-
-  # Convenience list for safe testing
-  test_tickers:
-    - SPY
-    - VOO
-    - XLV
-    - XLE
-    - TLT
-
-# AUM/NAV sourcing for flow calculations.
-# Default is yfinance-first, with optional fallbacks.
-aum_nav:
-  # Order of attempts for AUM/NAV inputs.
-  # - yfinance: tries totalAssets (AUM) + navPrice (NAV)
-  # - alphavantage: ETF_PROFILE net_assets (AUM-only)
-  source_order:
-    - yfinance
-    - alphavantage
-
-  yfinance:
-    # yfinance info lookups are per-ticker; add a small sleep if you see throttling.
-    sleep_seconds_per_ticker: 0
-
-api:
-  alphavantage:
-    base_url: "https://www.alphavantage.co/query"
-    api_key_env: "ALPHA_VANTAGE_API_KEY"
-    timeout_seconds: 20
-    # Alpha Vantage free-tier caps are very low; keep this small.
-    max_calls_per_run: 25
-    # Alpha Vantage is rate-limited; throttle between calls.
-    sleep_seconds_between_calls: 15
-
-prices:
-  # We use yfinance for closes because it batches many tickers in one request.
-  source: "yfinance"
-
-  yfinance:
-    # We fetch a small window around the session date to be robust to holidays.
-    lookback_calendar_days: 10
-
-calc:
-  # Primary flow series uses NAV-to-NAV return factor.
-  primary_return_basis: "nav"  # nav | close
-
-  # Also compute the alternate flow series (close-to-close).
-  compute_secondary_close_based_series: true
+etfiq:
+  base_url: "https://etfiq.com/data/flows"
+  # A plain generic client name; no personal contact details.
+  user_agent: "deanfi-collectors (+https://deanfi.com)"
+  # Minimum seconds between two requests to etfiq.com (about 1 request per second).
+  min_interval_seconds: 1.1
+  # Per request; kept short so a slow ETFIQ cannot hold the deanfi-data-repo lock for long.
+  timeout_seconds: 30
+  # One retry after a connection error or 5xx, after this many seconds.
+  retry_wait_seconds: 10
 
 output:
   directory: "./output"
+  latest_file: "etf_flows_latest.json"
+  history_file: "etf_flows_history.json"
+  # One copy of the latest file per ETFIQ edition: <archive_dir>/YYYY-MM-DD.json
+  archive_dir: "daily"
   indent: 2
+  # Daily covered totals kept in the history file.
+  history_sessions: 250
+  # Per-fund daily rows kept for each barometer fund in the history file.
+  barometer_history_sessions: 63
 
-  # File naming (monthly partitions)
-  per_ticker_prefix: "etf_fund_flows"
+top_movers:
+  count: 10
+  # Leave out a fund whose round trip is at least this share of its flow.
+  round_trip_exclude_share: 0.5
 
-  aggregates:
-    enabled: true
-    asset_class_prefix: "etf_fund_flows_agg_asset_class"
-    category_prefix: "etf_fund_flows_agg_category"
-    subcategory_prefix: "etf_fund_flows_agg_subcategory"
+# Issuers readers will look for. The coverage statement names those of them
+# with no daily coverage in ETFIQ's coverage file.
+notable_issuers:
+  - Vanguard
+  - Fidelity
+  - Schwab
+  - Global X
+  - WisdomTree
+  - Dimensional
+  - Franklin
+  - Capital Group
+  - ARK
+  - Grayscale
+  - 21Shares
+
+# Fixed set of familiar funds. Each must be daily-covered in ETFIQ's coverage
+# file; the collector drops (and lists) any that are not. Reasons: README.md.
+barometer:
+  - {ticker: SPY, group: "U.S. core"}
+  - {ticker: IVV, group: "U.S. core"}
+  - {ticker: QQQ, group: "U.S. core"}
+  - {ticker: IWM, group: "U.S. core"}
+  - {ticker: DIA, group: "U.S. core"}
+  - {ticker: RSP, group: "U.S. core"}
+  - {ticker: IWF, group: "Growth and value"}
+  - {ticker: IWD, group: "Growth and value"}
+  - {ticker: XLK, group: "Sectors"}
+  - {ticker: XLF, group: "Sectors"}
+  - {ticker: XLE, group: "Sectors"}
+  - {ticker: XLV, group: "Sectors"}
+  - {ticker: XLI, group: "Sectors"}
+  - {ticker: XLY, group: "Sectors"}
+  - {ticker: XLP, group: "Sectors"}
+  - {ticker: XLU, group: "Sectors"}
+  - {ticker: XLB, group: "Sectors"}
+  - {ticker: XLRE, group: "Sectors"}
+  - {ticker: XLC, group: "Sectors"}
+  - {ticker: SOXX, group: "Sectors"}
+  - {ticker: EFA, group: "International"}
+  - {ticker: IEFA, group: "International"}
+  - {ticker: EEM, group: "International"}
+  - {ticker: IEMG, group: "International"}
+  - {ticker: SGOV, group: "Bonds"}
+  - {ticker: SHY, group: "Bonds"}
+  - {ticker: IEF, group: "Bonds"}
+  - {ticker: TLT, group: "Bonds"}
+  - {ticker: AGG, group: "Bonds"}
+  - {ticker: LQD, group: "Bonds"}
+  - {ticker: HYG, group: "Bonds"}
+  - {ticker: GLD, group: "Precious metals"}
+  - {ticker: IAU, group: "Precious metals"}
+  - {ticker: SLV, group: "Precious metals"}
+  - {ticker: IBIT, group: "Spot crypto"}
+  - {ticker: ETHA, group: "Spot crypto"}
+  - {ticker: BITB, group: "Spot crypto"}
+  - {ticker: TQQQ, group: "Leveraged"}
+  - {ticker: SOXL, group: "Leveraged"}
+
+# Familiar funds ETFIQ does not cover daily, and the labelled stand-ins shown
+# instead. A note is published only while the fund is still not daily-covered.
+proxies:
+  - {for: VOO, use: [IVV, SPY], note: "IVV and SPY in place of VOO (Vanguard reports monthly only)"}
+  - {for: VTI, use: [], note: "VTI (Vanguard) is not covered daily; no stand-in"}
+  - {for: BND, use: [AGG], note: "AGG in place of BND (Vanguard reports monthly only)"}
+
+crypto:
+  tickers: [IBIT, ETHA, BITB]
+  # Spot funds readers expect in a crypto flows table; those ETFIQ does not
+  # cover daily are named in the box's label.
+  expected_peers: [FBTC, GBTC, BTC, ARKB, HODL, BRRR, FETH, ETHE]
+
+# Rotation panels built from ETFIQ segments (aggregates.json groups.segment).
+rotation:
+  windows: ["1W", "1M"]
+  sectors:
+    title: "Sectors"
+    segments:
+      - "Stocks / Technology"
+      - "Stocks / Financials"
+      - "Stocks / Health care"
+      - "Stocks / Industrials"
+      - "Stocks / Energy"
+      - "Stocks / Consumer cyclical"
+      - "Stocks / Consumer defensive"
+      - "Stocks / Communications"
+      - "Stocks / Utilities"
+      - "Stocks / Materials"
+      - "Stocks / U.S. real estate"
+  regions:
+    title: "Regions"
+    buckets:
+      - id: us
+        label: "U.S."
+        segments:
+          - "Stocks / U.S. large-cap value"
+          - "Stocks / U.S. large-cap blend"
+          - "Stocks / U.S. large-cap growth"
+          - "Stocks / U.S. mid-cap value"
+          - "Stocks / U.S. mid-cap blend"
+          - "Stocks / U.S. mid-cap growth"
+          - "Stocks / U.S. small-cap value"
+          - "Stocks / U.S. small-cap blend"
+          - "Stocks / U.S. small-cap growth"
+          # ETFIQ files sector funds under sector segments, not size/style. These are
+          # mostly U.S. funds but include a few global sector funds (e.g. IXN).
+          - "Stocks / Technology"
+          - "Stocks / Financials"
+          - "Stocks / Health care"
+          - "Stocks / Industrials"
+          - "Stocks / Energy"
+          - "Stocks / Consumer cyclical"
+          - "Stocks / Consumer defensive"
+          - "Stocks / Communications"
+          - "Stocks / Utilities"
+          - "Stocks / Materials"
+          - "Stocks / U.S. real estate"
+      - id: developed_international
+        label: "Developed international"
+        segments:
+          - "Stocks / International large-cap value"
+          - "Stocks / International large-cap blend"
+          - "Stocks / International large-cap growth"
+          - "Stocks / International small and mid-cap value"
+          - "Stocks / International small and mid-cap blend"
+          - "Stocks / International small and mid-cap growth"
+          - "Stocks / Europe"
+          - "Stocks / Japan"
+      - id: emerging_markets
+        label: "Emerging markets"
+        segments:
+          - "Stocks / Emerging markets"
+          - "Stocks / China region"
+          - "Stocks / India"
+          - "Stocks / Latin America"
+    # Segments that mix developed and emerging markets or span the globe: shown
+    # with their own flows, in no bucket.
+    unbucketed:
+      - "Stocks / Asia-Pacific"
+      - "Stocks / Asia-Pacific excluding Japan"
+      - "Stocks / Single country or narrow region"
+      - "Stocks / Global large-cap value"
+      - "Stocks / Global large-cap blend"
+      - "Stocks / Global large-cap growth"
+      - "Stocks / Global small and mid-cap"
+      - "Stocks / Global real estate"
+  size_style:
+    title: "Size and style (U.S.)"
+    cells:
+      - {segment: "Stocks / U.S. large-cap value", size: large, style: value}
+      - {segment: "Stocks / U.S. large-cap blend", size: large, style: blend}
+      - {segment: "Stocks / U.S. large-cap growth", size: large, style: growth}
+      - {segment: "Stocks / U.S. mid-cap value", size: mid, style: value}
+      - {segment: "Stocks / U.S. mid-cap blend", size: mid, style: blend}
+      - {segment: "Stocks / U.S. mid-cap growth", size: mid, style: growth}
+      - {segment: "Stocks / U.S. small-cap value", size: small, style: value}
+      - {segment: "Stocks / U.S. small-cap blend", size: small, style: blend}
+      - {segment: "Stocks / U.S. small-cap growth", size: small, style: growth}
+  bond_duration:
+    title: "Bonds by duration (government, shortest first)"
+    segments:
+      - "Bonds / Cash and ultrashort"
+      - "Bonds / Short-term government"
+      - "Bonds / Intermediate-term government"
+      - "Bonds / Long-term government"
+      - "Bonds / Short-term inflation-protected"
+      - "Bonds / Inflation-protected"
+  bond_credit:
+    title: "Bonds by credit"
+    segments:
+      - "Bonds / Intermediate core bond"
+      - "Bonds / Corporate bond"
+      - "Bonds / High yield"
+      - "Bonds / Bank loans"
+      - "Bonds / Emerging-markets bond"
+      - "Bonds / Municipal, national, intermediate"

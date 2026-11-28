@@ -90,36 +90,33 @@ def test_options_test_mode_flag(tmp_path):
 
 
 ETF_STEP = ("etf-fund-flows.yml", "Generate ETF fund flows")
+ETF_CALL = ("fetch_etf_fund_flows.py --config ./config.yml "
+            "--published ../data-cache/etf-fund-flows/etf_flows_latest.json")
 
 
-@pytest.mark.parametrize("tickers", ['SPY"; touch pwned; "', "SPY,$(touch pwned)", "SPY;QQQ", ""])
-def test_etf_tickers_reject_shell_metacharacters_and_empty(tmp_path, tickers):
+@pytest.mark.parametrize("mode", ["fulll", "full; touch pwned", "$(touch pwned)"])
+def test_etf_unknown_mode_is_rejected(tmp_path, mode):
     step = _step(*ETF_STEP)
-    result, calls = _run_step(step, tmp_path, {"EVENT_NAME": "workflow_dispatch", "MODE": "test",
-                                               "TICKERS": tickers}, "etffundflows")
+    result, calls = _run_step(step, tmp_path, {"EVENT_NAME": "workflow_dispatch", "MODE": mode},
+                              "etffundflows")
     assert result.returncode != 0
     assert calls == []
     assert not (tmp_path / "etffundflows" / "pwned").exists()
 
 
-def test_etf_unknown_mode_is_rejected(tmp_path):
-    step = _step(*ETF_STEP)
-    result, calls = _run_step(step, tmp_path, {"EVENT_NAME": "workflow_dispatch", "MODE": "fulll",
-                                               "TICKERS": "SPY"}, "etffundflows")
-    assert result.returncode != 0
-    assert calls == []
+ETF_TEST_CALL = "fetch_etf_fund_flows.py --config ./config.yml"
 
 
-@pytest.mark.parametrize("event,mode,tickers,expected", [
-    ("schedule", "", "", "fetch_etf_fund_flows.py --config ./config.yml"),
-    ("workflow_dispatch", "full", "SPY", "fetch_etf_fund_flows.py --config ./config.yml"),
-    ("workflow_dispatch", "test", "SPY,VOO,BRK.B",
-     "fetch_etf_fund_flows.py --config ./config.yml --tickers SPY,VOO,BRK.B"),
+@pytest.mark.parametrize("event,mode,expected", [
+    ("schedule", "", ETF_CALL),
+    ("workflow_dispatch", "full", ETF_CALL),
+    # test runs never skip on the published edition, so the artifact always has output
+    ("workflow_dispatch", "test", ETF_TEST_CALL),
+    ("workflow_dispatch", "", ETF_TEST_CALL),
 ])
-def test_etf_valid_inputs_reach_collector(tmp_path, event, mode, tickers, expected):
+def test_etf_valid_inputs_reach_collector(tmp_path, event, mode, expected):
     step = _step(*ETF_STEP)
-    result, calls = _run_step(step, tmp_path, {"EVENT_NAME": event, "MODE": mode, "TICKERS": tickers},
-                              "etffundflows")
+    result, calls = _run_step(step, tmp_path, {"EVENT_NAME": event, "MODE": mode}, "etffundflows")
     assert result.returncode == 0, result.stderr
     assert calls == [expected]
 

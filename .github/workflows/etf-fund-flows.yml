@@ -2,31 +2,30 @@ name: ETF Fund Flows (Daily)
 
 on:
   schedule:
-  # Weeknights after US market close: 21:45 UTC is 4:45pm EST / 5:45pm EDT, after the close year-round.
-  - cron: '45 21 * * 1-5'
+  # ETFIQ rebuilds its flow files nightly at an undocumented hour. deanfi-data's
+  # combine runs after daily-news, which GitHub has been starting hours after
+  # its 22:30 UTC cron (03:18-06:10 UTC in late Nov 2026): the 01:00 run lands
+  # before it and the 03:30 run usually does. The daily 03:30 run also catches
+  # weekend and late editions. A run whose edition is not newer than the published one writes
+  # nothing, so extra runs are harmless.
+  - cron: '0 1 * * 2-6'
+  - cron: '30 3 * * *'
   workflow_dispatch:
     inputs:
       mode:
-        description: 'Run mode'
+        description: 'Run mode (test uploads an artifact; full publishes)'
         required: false
         default: 'test'
         type: choice
         options:
           - test
           - full
-      tickers:
-        description: 'Comma-separated tickers (optional override)'
-        required: false
-        default: 'SPY,VOO,XLV,XLE,TLT'
 
 env:
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: "true"
-  ALPHA_VANTAGE_API_KEY: "${{ secrets.ALPHA_VANTAGE_API_KEY }}"
   DATA_REPO: "${{ github.repository_owner }}/deanfi-data"
   DATA_REPO_TOKEN: "${{ secrets.DATA_REPO_TOKEN }}"
-  # Only scheduled runs and manual "full" runs publish. A manual "test" run
-  # covers a handful of tickers; publishing it would rebuild that date's
-  # aggregates (and tickers_total) from those tickers alone.
+  # Only scheduled runs and manual "full" runs publish.
   PUBLISH: "${{ github.event_name == 'schedule' || github.event.inputs.mode == 'full' }}"
 
 # Pushes to deanfi-data use DATA_REPO_TOKEN; GITHUB_TOKEN only reads this repo.
@@ -63,73 +62,66 @@ jobs:
       - name: Install dependencies
         run: pip install -r requirements.txt
 
-      # Flows need the prior session's AUM/NAV. The script upserts into the
-      # month files in etffundflows/output/, so seed them from deanfi-data;
-      # without this every run starts empty, writes a one-day file with
-      # missing_prior_day on every ticker, and overwrites the history.
-      - name: Seed existing monthly outputs from data repo
-        run: |
-          mkdir -p etffundflows/output
-          cp data-cache/etf-fund-flows/etf_fund_flows_*.json etffundflows/output/ 2>/dev/null || true
-          ls etffundflows/output | tail -8
-
-      # Fails closed: no continue-on-error. The script writes the month files
-      # in place over the seeded copies, so a crash part-way can leave a
-      # partial file; a failed step skips every publish step below, the job
-      # fails, and deanfi-data keeps its last good files. A first run with
-      # nothing to seed, or a ticker without a prior point, is not a failure:
-      # the script records missing_prior_day and exits 0.
+      # Fails closed: no continue-on-error. A fetch, parse or completeness
+      # failure exits 1 before anything is written, the publish steps are
+      # skipped and deanfi-data keeps its last good files. On publishing runs an
+      # edition that is not newer than the published etf_flows_latest.json
+      # writes nothing and exits 0; test runs always write, for the artifact.
       - name: Generate ETF fund flows
-        # Inputs arrive as data through env, never interpolated into the script.
         env:
           EVENT_NAME: ${{ github.event_name }}
           MODE: ${{ inputs.mode }}
-          TICKERS: ${{ inputs.tickers }}
         run: |
           set -euo pipefail
           cd etffundflows
-
-          if [ "$EVENT_NAME" = "schedule" ]; then
-            echo "Scheduled run: full universe"
-            python fetch_etf_fund_flows.py --config ./config.yml
-            exit 0
+          if [ "$EVENT_NAME" != "schedule" ] && [ "${MODE:-test}" != "test" ] && [ "${MODE:-test}" != "full" ]; then
+            echo "::error::mode must be test or full"
+            exit 1
           fi
-
-          # Manual runs default to test mode unless set to full
-          case "${MODE:-test}" in
-            full)
-              echo "Manual full run"
-              python fetch_etf_fund_flows.py --config ./config.yml
-              ;;
-            test)
-              if [ "${#TICKERS}" -gt 500 ] || ! [[ "$TICKERS" =~ ^[A-Za-z0-9.-]+(\ *,\ *[A-Za-z0-9.-]+)*$ ]]; then
-                echo "::error::tickers must be a comma-separated list of symbols (letters, digits, '.' and '-')"
-                exit 1
-              fi
-              echo "Manual test run: tickers=$TICKERS"
-              python fetch_etf_fund_flows.py --config ./config.yml --tickers "$TICKERS"
-              ;;
-            *)
-              echo "::error::mode must be test or full"
-              exit 1
-              ;;
-          esac
+          if [ "$EVENT_NAME" != "schedule" ] && [ "${MODE:-test}" = "test" ]; then
+            python fetch_etf_fund_flows.py --config ./config.yml
+          else
+            python fetch_etf_fund_flows.py --config ./config.yml \
+              --published ../data-cache/etf-fund-flows/etf_flows_latest.json
+          fi
 
       - name: Upload test-mode outputs as artifact
         if: env.PUBLISH != 'true'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
         with:
           name: etf-fund-flows-test-output
-          path: etffundflows/output/*.json
+          path: etffundflows/output/
           if-no-files-found: warn
           retention-days: 7
 
+      # No latest file means the edition was not new: nothing to copy. A new
+      # edition must bring all three files; a missing one or a failed copy
+      # fails the job before freshness or the push.
       - name: Copy to data repo
         if: env.PUBLISH == 'true'
         run: |
-          mkdir -p data-cache/etf-fund-flows
-          cp etffundflows/output/*.json data-cache/etf-fund-flows/ 2>/dev/null || true
-          echo "✅ ETF fund flows files copied (missing outputs skipped)"
+          set -euo pipefail
+          out=etffundflows/output
+          if [ ! -f "$out/etf_flows_latest.json" ]; then
+            echo "⏭  No new ETFIQ edition; nothing to copy"
+            exit 0
+          fi
+          as_of=$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["meta"]["as_of"])' "$out/etf_flows_latest.json")
+          if ! [[ "$as_of" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]]; then
+            echo "::error::etf_flows_latest.json has a bad meta.as_of: $as_of"
+            exit 1
+          fi
+          for f in "$out/etf_flows_latest.json" "$out/etf_flows_history.json" "$out/daily/$as_of.json"; do
+            if [ ! -f "$f" ]; then
+              echo "::error::new edition $as_of is missing $f"
+              exit 1
+            fi
+          done
+          mkdir -p data-cache/etf-fund-flows/daily
+          cp "$out/etf_flows_history.json" data-cache/etf-fund-flows/
+          cp "$out/daily/$as_of.json" data-cache/etf-fund-flows/daily/
+          cp "$out/etf_flows_latest.json" data-cache/etf-fund-flows/
+          echo "✅ ETF fund flows edition $as_of copied"
 
       - name: Update data freshness
         if: env.PUBLISH == 'true'
@@ -143,8 +135,8 @@ jobs:
           fp = Path('data-cache/data_freshness.json')
           data = json.loads(fp.read_text()) if fp.exists() else {"sections": {}}
 
-          # The output dir always holds the seeded month files, so "has files"
-          # says nothing; only a change against deanfi-data counts as new data.
+          # A run whose ETFIQ edition was not new copies nothing; only a change
+          # against deanfi-data counts as new data.
           changed = subprocess.run(
               ['git', 'status', '--porcelain', '--', 'etf-fund-flows'],
               cwd='data-cache', capture_output=True, text=True, check=True,
