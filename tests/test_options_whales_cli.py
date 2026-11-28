@@ -50,3 +50,18 @@ def test_invalid_lookback_is_rejected(monkeypatch, value):
     config, code = _run_main(monkeypatch, "--lookback", value)
     assert code == 2
     assert config["collection"]["lookback_trading_days"] == 5
+
+
+def test_call_put_ratio_is_calls_over_puts_on_bearish_days():
+    from optionswhales.utils import calculate_sentiment
+
+    bearish = calculate_sentiment([
+        {"type": "CALL", "premium": 95.8},
+        {"type": "PUT", "premium": 133.9},
+    ])
+    assert bearish["direction"] == "BEARISH"
+    assert bearish["call_put_ratio"] == 0.72
+
+    bullish = calculate_sentiment([{"type": "CALL", "premium": 300}, {"type": "PUT", "premium": 100}])
+    assert bullish["direction"] == "BULLISH"
+    assert bullish["call_put_ratio"] == 3.0

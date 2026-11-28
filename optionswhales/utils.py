@@ -647,13 +647,12 @@ def calculate_sentiment(trades: List[Dict]) -> Dict[str, Any]:
     
     if call_premium > put_premium:
         direction = 'BULLISH'
-        ratio = call_premium / put_premium if put_premium > 0 else float('inf')
     elif put_premium > call_premium:
         direction = 'BEARISH'
-        ratio = put_premium / call_premium if call_premium > 0 else float('inf')
     else:
         direction = 'NEUTRAL'
-        ratio = 1.0
+    # Always calls / puts, as the field name and README say (< 1 = put-heavy).
+    ratio = call_premium / put_premium if put_premium > 0 else float('inf')
     
     return {
         'direction': direction,
