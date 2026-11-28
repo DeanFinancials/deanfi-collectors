@@ -25,7 +25,7 @@ Single entry point for coding agents in `deanfi-collectors`. This file is the ta
 Break these only when the task explicitly changes them.
 
 - Every job that pushes to deanfi-data uses concurrency group `deanfi-data-repo` with `queue: max` and `cancel-in-progress: false`, and sets `timeout-minutes`. Jobs that only wait or collect use their own group.
-- Commit pattern: collect → copy into the data-cache checkout of deanfi-data → update data_freshness.json → `git add` only the workflow's own sections → `git commit` → `git pull --rebase origin main` → `git push`. The intraday market workflow publishes through `scripts/publish_market_data.py` instead.
+- Commit pattern: collect → copy into the data-cache checkout of deanfi-data → update data_freshness.json → `git add` only the workflow's own sections → `git commit` → `git pull --rebase origin main` → `git push`. The intraday market workflow and stock whales publish through `scripts/publish_market_data.py` and `scripts/publish_stock_whales.py` instead.
 - The yfinance price cache (parquet) persists through the actions/cache action only. Never commit it or add cache/ to a `git add` line.
 - Validators reject bad data before it replaces good data: collectors exit non-zero on zero successful tickers (`shared/fetch_guard.py`), and `scripts/validate_snapshots.py` blocks empty, null-price or malformed market snapshots. Never write an empty payload over a good file.
 - Every third-party action is pinned to a full commit SHA with a version comment (`tests/test_workflow_action_pinning.py`).

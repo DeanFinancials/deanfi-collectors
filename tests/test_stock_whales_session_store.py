@@ -129,15 +129,41 @@ def test_largest_closing_print_is_the_closing_auction():
 
 def test_unclassifiable_reason():
     close = 317.1
+    regular_close = datetime(2026, 11, 24, 21, 0, tzinfo=timezone.utc)
+    after = "2026-11-24T21:24:40.213993971Z"
     # JPM Nov 24: after-hours dark prints at the 317.10 closing auction price.
-    assert store_mod.unclassifiable_reason(raw(1, price=317.1, conditions=(" ", "T")), close) == "closing_price"
-    assert store_mod.unclassifiable_reason(raw(1, price=317.1, conditions=(" ", "U")), close) == "closing_price"
+    for code in ("T", "U"):
+        trade = raw(1, price=317.1, conditions=(" ", code), t=after)
+        assert store_mod.unclassifiable_reason(trade, close, regular_close) == "closing_price"
     # Late reports: the timestamp is the report time, not the execution time.
     for code in ("Z", "U", "L"):
-        assert store_mod.unclassifiable_reason(raw(1, price=316.0, conditions=(" ", code)), close) == "late_report"
-        assert store_mod.unclassifiable_reason(raw(1, price=316.0, conditions=(" ", code)), None) == "late_report"
-    # Classifiable: an after-hours trade away from the close, a regular-hours trade at the close
-    # price, and a Form T trade when the close is not known.
-    assert store_mod.unclassifiable_reason(raw(1, price=318.0, conditions=(" ", "T")), close) is None
-    assert store_mod.unclassifiable_reason(raw(1, price=317.1, conditions=(" ", "F")), close) is None
-    assert store_mod.unclassifiable_reason(raw(1, price=317.1, conditions=(" ", "T")), None) is None
+        trade = raw(1, price=316.0, conditions=(" ", code), t=after)
+        assert store_mod.unclassifiable_reason(trade, close, regular_close) == "late_report"
+        assert store_mod.unclassifiable_reason(trade, None, None) == "late_report"
+    # Classifiable: an after-hours trade away from the close, a regular-hours trade at the
+    # close price, a premarket Form T trade at the close price, and an unknown close.
+    assert store_mod.unclassifiable_reason(raw(1, price=318.0, conditions=(" ", "T"), t=after), close, regular_close) is None
+    assert store_mod.unclassifiable_reason(raw(1, price=317.1, conditions=(" ", "F"), t=after), close, regular_close) is None
+    premarket = raw(1, price=317.1, conditions=(" ", "T"), t="2026-11-24T12:00:00Z")
+    assert store_mod.unclassifiable_reason(premarket, close, regular_close) is None
+    assert store_mod.unclassifiable_reason(raw(1, price=317.1, conditions=(" ", "T"), t=after), None, regular_close) is None
+
+
+def test_canceled_and_corrected_trades():
+    # Alpaca flags the original row: {"u": "canceled"} (seen live on JPM, KEYS and A, Nov 24).
+    canceled = dict(raw(1), u="canceled")
+    assert not store_mod.is_countable_trade(canceled)
+    assert not store_mod.is_countable_trade(dict(raw(1), u="incorrect"))
+    assert store_mod.is_countable_trade(dict(raw(1), u="corrected"))
+
+    ts = store_mod.TickerSession()
+    ts.note_closing_print(dict(raw(5, 900_000, conditions=(" ", "6")), u="canceled"))
+    assert ts.closing_price is None
+
+    ts.add_trades([store_mod.compact_trade(raw(1), 1_000_000), store_mod.compact_trade(raw(2), 2_000_000)], keep=5)
+    ts.remove_trades([("D", 1)])
+    assert [t["i"] for t in ts.trades] == [2]
+
+    corrected = store_mod.compact_trade(dict(raw(2, price=101.0), u="corrected"), 2_020_000)
+    ts.add_trades([corrected], keep=5)
+    assert [(t["i"], t["v"], t.get("u")) for t in ts.trades] == [(2, 2_020_000, "corrected")]

@@ -22,7 +22,10 @@ collection:
   sip_delay_minutes: 16
 
   # Per-run time budgets. Scanning stops at scan_budget_minutes and resumes next run;
-  # direction lookups stop at run_budget_minutes. Keep below the workflow timeout.
+  # direction lookups stop at run_budget_minutes. No request starts after its budget, so a
+  # run overshoots by at most one in-flight request per worker (30s timeout plus up to 60s
+  # of rate-limit wait). Keep run_budget_minutes + 2 + setup and artifact upload below the
+  # workflow's 40-minute job timeout.
   scan_budget_minutes: 20
   run_budget_minutes: 28
 

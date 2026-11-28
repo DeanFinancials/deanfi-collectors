@@ -127,6 +127,24 @@ def get_nyse_trading_days(start_date: datetime, end_date: datetime) -> List[date
         return [d.to_pydatetime() for d in dates]
 
 
+def get_nyse_regular_closes(start_date: datetime, end_date: datetime) -> Dict:
+    """
+    NYSE sessions between the dates mapped to their regular close (aware UTC datetime),
+    including early closes (1pm ET the day after Thanksgiving, Christmas Eve, ...).
+
+    Without pandas_market_calendars: weekdays, closing at 4pm New York time.
+    """
+    from datetime import time as dtime, timezone
+    from zoneinfo import ZoneInfo
+    if HAS_MARKET_CALENDAR:
+        schedule = mcal.get_calendar('NYSE').schedule(start_date=start_date, end_date=end_date)
+        return {index.date(): row['market_close'].to_pydatetime().astimezone(timezone.utc)
+                for index, row in schedule.iterrows()}
+    new_york = ZoneInfo("America/New_York")
+    return {d.date(): datetime.combine(d.date(), dtime(16, 0), tzinfo=new_york).astimezone(timezone.utc)
+            for d in pd.bdate_range(start=start_date, end=end_date)}
+
+
 def get_lookback_start_date(trading_days: int = 5) -> datetime:
     """
     Calculate the start date for a given number of trading days lookback.

@@ -53,7 +53,7 @@ See `config.yml` for all configurable parameters:
 
 A trade qualifies as a "whale" when it is an ordinary trade and its **value** is at least the tier threshold. The tier `shares` fields in `config.yml` are not used for selection: a share count alone let sub-$1M trades of cheap stocks qualify.
 
-Excluded prints (`session_store.EXCLUDED_CONDITIONS`): opening, reopening and closing auction prints and official open/close reports (`O Q 5 6 M 9`; the official reports repeat the auction print and an auction has no aggressor), average-price (`W B`), derivatively priced (`4`), contingent and qualified contingent (`7 V`), prior reference price (`P`), cash/next-day/seller settlement (`C N R`), price variation (`H`) and cross (`X`) trades. Duplicate reports of one trade are dropped by exchange and trade id.
+Excluded prints (`session_store.EXCLUDED_CONDITIONS`): opening, reopening and closing auction prints and official open/close reports (`O Q 5 6 M 9`; the official reports repeat the auction print and an auction has no aggressor), average-price (`W B`), derivatively priced (`4`), contingent and qualified contingent (`7 V`), prior reference price (`P`), cash/next-day/seller settlement (`C N R`), price variation (`H`) and cross (`X`) trades. Trades Alpaca flags `u: canceled` or `u: incorrect` are dropped, and removed from the store if a copy was stored; a `u: corrected` trade replaces a stored copy with the same exchange and id. Alpaca sets the flag on the original row, and rows behind the cursor are not re-read, so a cancellation flagged after the trade was read is not seen. Duplicate reports of one trade are dropped by exchange and trade id.
 
 | Tier | Value |
 |------|-------|
@@ -79,12 +79,12 @@ The view covers the last **5 NYSE sessions**, each the 4:00am-8:00pm ET extended
 
 Alpaca's Basic plan allows 200 requests/minute and SIP data only once it is 15 minutes old, and the trades endpoint has no size filter, so one run cannot read a whole session for 500 tickers. The workflow runs hourly in market hours plus once after 8pm ET. Each run:
 
-1. Reads every ticker forward from its cursor to 16 minutes ago, newest session first, paging through every trade, until `scan_budget_minutes`. A ticker cut by the budget resumes from the last trade read.
+1. Reads every ticker forward from its cursor to 16 minutes ago, newest session first, paging through every trade, until `scan_budget_minutes`. No request starts after the budget; a ticker cut by it (including one not reached) resumes from the last trade read. A failed page also leaves the cursor at the last trade read; only a symbol Alpaca rejects on its first page (400/404/422) counts as read. A 429 is retried at most 4 times (5, 10, 20, 40s), never past the budget. If every ticker read fails, the run exits non-zero and nothing is published.
 2. Keeps each session's 20 largest qualifying trades per ticker in `sessions/YYYY-MM-DD.json` (published to deanfi-data `stock-whales/sessions/`; `keep_sessions` files are kept).
 3. Selects whale trades from every **complete** session plus the newest session while it is still being read. A partly read older session stays out, so a slow backfill never understates a day.
-4. Classifies selected trades that have no direction yet (see Direction Inference), until `run_budget_minutes`. Directions are stored, so each trade is looked up once.
+4. Labels selected trades that no quote can classify (see Trades left UNKNOWN), then classifies the rest that have no direction yet from quotes, largest first, until `run_budget_minutes`. Quote directions are stored, so each trade is looked up once.
 
-`metadata.lookback_start`/`lookback_end` are the first and last session dates in the view and `trading_days` is their count, so after a gap the label shows fewer sessions rather than claiming five. `metadata.sessions` lists each session's status, and `direction_pending` counts selected trades still unclassified (they count as NEUTRAL until resolved).
+`metadata.lookback_start`/`lookback_end` are the first and last session dates in the view and `trading_days` is their count, so after a gap the label shows fewer sessions rather than claiming five. `metadata.sessions` lists each session's status, and `direction_pending` counts selected trades still unclassified (direction `UNKNOWN` with no `direction_basis`; they count as NEUTRAL until resolved).
 
 ## Output Files
 
@@ -194,11 +194,11 @@ Some trades have no valid quote to compare against. They get direction `UNKNOWN`
 
 | `direction_basis` | Trade | Why no quote applies |
 |---|---|---|
-| `closing_price` | Extended-hours print (`T` or `U`) at exactly the session's closing auction price | Trades done at the close and reported after it, mostly dark (`D`). The auction set the price, so the post-close quote says nothing about the aggressor. The closing price is the largest closing print (`6`) read for that ticker and session (`close` in the session file). |
+| `closing_price` | Extended-hours print (`T` or `U`) after the session's regular close (NYSE calendar, so 1pm ET on early-close days) at exactly the closing auction price | Trades done at the close and reported after it, mostly dark (`D`). The auction set the price, so the post-close quote says nothing about the aggressor. The closing price is the largest closing print (`6`) read for that ticker and session (`close` in the session file). |
 | `late_report` | Reported out of sequence or late (`Z`, `U`, `L`) | Alpaca gives only the report time. The trade executed earlier, so the quote at the report time is not the one it traded against. |
 | `no_quote` | No quote in the 10s before the trade | Thin extended-hours quoting. A wider lookback would label trades against stale quotes. |
 
-`closing_price` and `late_report` trades cost no quote request.
+`closing_price` and `late_report` trades cost no quote request. Both labels are re-checked every run, so a stored label follows the session's closing price if it first appears or changes in a later run. An after-close `T`/`U` print read before its session's closing print stays pending (no quote spent) until the closing print is read or the ticker's session is read to its end.
 
 ### High Confidence Threshold
 
@@ -248,7 +248,7 @@ Direction Inference: /v2/stocks/{symbol}/quotes, last quote ≤10s before each s
 ### Rate limiting
 
 - Collector respects 180 requests/minute across `workers` threads (`rate_limiting` in config)
-- Will automatically wait if rate limited
+- Retries a 429 at most 4 times with backoff, never past the run budget
 - If sessions stay incomplete (`metadata.sessions`, `tickers_cut_by_budget` in the run summary), the hourly runs are not keeping up: raise `scan_budget_minutes` within the workflow timeout
 
 ### Missing tickers

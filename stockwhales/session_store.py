@@ -40,20 +40,32 @@ EXCLUDED_CONDITIONS = frozenset({"O", "Q", "5", "6", "M", "9", "W", "B", "4", "7
 # session is the listing market's closing auction.
 CLOSING_PRINT_CONDITION = "6"
 
-# Kept trades that no quote can classify (TickerSession direction "basis"):
+# Kept trades that no quote can classify (stored direction "basis"):
+#   T, U after the regular close, at the closing auction price
+#               trades done at the close (benchmark/guaranteed-close facilitation) and
+#               reported after it. The auction set the price, not a bid or an offer.
 #   Z, U, L     reported late (sold out of sequence, extended-hours sold out of sequence,
 #               sold last). Alpaca gives only the report timestamp, so the quote at that
 #               time is not the quote the trade executed against.
-#   T, U at the closing auction price
-#               trades done at the close (benchmark/guaranteed-close facilitation) and
-#               reported after it. The auction set the price, not a bid or an offer.
 LATE_REPORT_CONDITIONS = frozenset({"Z", "U", "L"})
 EXTENDED_HOURS_CONDITIONS = frozenset({"T", "U"})
+UNCLASSIFIABLE_BASES = frozenset({"closing_price", "late_report"})
+
+# Alpaca's trade update flag `u`: "canceled", or "incorrect" (replaced by a separate
+# trade flagged "corrected", which is valid). A missing flag means the trade is valid.
+INVALID_UPDATES = frozenset({"canceled", "incorrect"})
+
+
+def is_invalidated(trade: Dict) -> bool:
+    """True when Alpaca flags the trade as canceled or replaced by a correction."""
+    return trade.get("u") in INVALID_UPDATES
 
 
 def is_countable_trade(trade: Dict) -> bool:
-    """True when a raw Alpaca trade is an ordinary trade at the market."""
+    """True when a raw Alpaca trade is a valid ordinary trade at the market."""
     conditions = trade.get("c") or []
+    if is_invalidated(trade):
+        return False
     return not any(code.strip() in EXCLUDED_CONDITIONS for code in conditions if code)
 
 
@@ -65,10 +77,17 @@ def is_closing_print(trade: Dict) -> bool:
     return CLOSING_PRINT_CONDITION in _codes(trade)
 
 
-def unclassifiable_reason(trade: Dict, closing_price: Optional[float]) -> Optional[str]:
+def is_after_close_print(trade: Dict, regular_close: Optional[datetime]) -> bool:
+    """An extended-hours print (T, U) after the session's regular close."""
+    return (regular_close is not None and bool(_codes(trade) & EXTENDED_HOURS_CONDITIONS)
+            and parse_ts(trade["t"]) >= regular_close)
+
+
+def unclassifiable_reason(trade: Dict, closing_price: Optional[float],
+                          regular_close: Optional[datetime]) -> Optional[str]:
     """Why a stored trade cannot be labelled buy/sell from a quote, or None when it can."""
     codes = _codes(trade)
-    if closing_price is not None and codes & EXTENDED_HOURS_CONDITIONS and trade.get("p") == closing_price:
+    if closing_price is not None and is_after_close_print(trade, regular_close) and trade.get("p") == closing_price:
         return "closing_price"
     if codes & LATE_REPORT_CONDITIONS:
         return "late_report"
@@ -104,7 +123,7 @@ def format_ts(value: datetime) -> str:
 
 def compact_trade(trade: Dict, value: float) -> Dict:
     """The fields kept per stored trade (Alpaca keys, plus value)."""
-    return {
+    compact = {
         "i": trade.get("i"),
         "t": trade.get("t"),
         "p": trade.get("p"),
@@ -114,6 +133,9 @@ def compact_trade(trade: Dict, value: float) -> Dict:
         "c": trade.get("c") or [],
         "v": value,
     }
+    if trade.get("u"):
+        compact["u"] = trade["u"]
+    return compact
 
 
 def trade_key(trade: Dict) -> tuple:
@@ -131,9 +153,15 @@ class TickerSession:
         # Largest closing print read so far ({"p", "s", "t"}): the closing auction.
         self.close = close
 
+    def remove_trades(self, keys: Iterable[tuple]) -> None:
+        """Drop stored trades by (exchange, id), e.g. ones Alpaca later flags as canceled."""
+        drop = set(keys)
+        if drop:
+            self.trades = [t for t in self.trades if trade_key(t) not in drop]
+
     def note_closing_print(self, trade: Optional[Dict]) -> None:
         """Keep the largest closing print; it is the listing market's auction."""
-        if trade and (self.close is None or (trade.get("s") or 0) > (self.close.get("s") or 0)):
+        if trade and not is_invalidated(trade) and (self.close is None or (trade.get("s") or 0) > (self.close.get("s") or 0)):
             self.close = {"p": trade.get("p"), "s": trade.get("s"), "t": trade.get("t")}
 
     @property
@@ -145,8 +173,11 @@ class TickerSession:
         merged = {trade_key(t): t for t in self.trades}
         for trade in candidates:
             key = trade_key(trade)
-            # Keep the stored copy: it may already carry a direction lookup.
-            merged.setdefault(key, trade)
+            if trade.get("u") == "corrected":
+                merged[key] = trade  # a correction replaces what was stored
+            else:
+                # Keep the stored copy: it may already carry a direction lookup.
+                merged.setdefault(key, trade)
         self.trades = heapq.nlargest(keep, merged.values(), key=lambda t: t.get("v", 0))
 
     def to_json(self) -> Dict:

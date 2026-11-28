@@ -52,14 +52,19 @@ from session_store import (
     compact_trade,
     fetch_window,
     format_ts,
+    UNCLASSIFIABLE_BASES,
+    is_after_close_print,
     is_closing_print,
     is_countable_trade,
+    is_invalidated,
     parse_ts,
     recent_sessions,
+    trade_key,
     unclassifiable_reason,
 )
+from shared.fetch_guard import assert_enough_succeeded
 from utils import (
-    get_nyse_trading_days,
+    get_nyse_regular_closes,
     convert_ticker_for_alpaca,
     convert_ticker_from_alpaca,
     infer_trade_direction,
@@ -115,46 +120,48 @@ class AlpacaStockClient:
             'APCA-API-SECRET-KEY': api_secret
         }
     
-    def _request(self, endpoint: str, params: Dict = None) -> Optional[Dict]:
-        """
-        Make a rate-limited API request.
-        
-        Args:
-            endpoint: API endpoint path
-            params: Query parameters
-            
-        Returns:
-            Response JSON or None on error
-        """
-        self.rate_limiter.wait_if_needed()
-        
-        url = f"{self.BASE_URL}{endpoint}"
-        
-        try:
-            response = requests.get(url, headers=self.headers, params=params, timeout=30)
-            self._local.status = response.status_code
+    # 429 handling: wait RETRY_BASE_SECONDS, doubling, at most MAX_RETRIES times.
+    MAX_RETRIES = 4
+    RETRY_BASE_SECONDS = 5
 
+    def _request(self, endpoint: str, params: Dict = None, deadline: Optional[float] = None) -> Optional[Dict]:
+        """
+        Make a rate-limited API request, retrying a 429 with backoff.
+
+        Returns the response JSON, or None on error. A retry is not started once the
+        `deadline` (time.monotonic()) has passed. The HTTP status of the last attempt
+        (None for a network error) is kept per thread in self._local.status.
+        """
+        url = f"{self.BASE_URL}{endpoint}"
+        for attempt in range(self.MAX_RETRIES + 1):
+            self.rate_limiter.wait_if_needed()
+            try:
+                response = requests.get(url, headers=self.headers, params=params, timeout=30)
+            except requests.exceptions.RequestException as e:
+                self._local.status = None
+                print(f"Request error: {e}")
+                return None
+            self._local.status = response.status_code
             if response.status_code == 200:
                 return response.json()
-            elif response.status_code == 429:
-                # Rate limited - wait and retry
-                print(f"Rate limited, waiting 5s...")
-                time.sleep(5)
-                return self._request(endpoint, params)
-            else:
+            if response.status_code != 429:
                 print(f"API error {response.status_code}: {response.text[:200]}")
                 return None
-                
-        except requests.exceptions.RequestException as e:
-            self._local.status = None
-            print(f"Request error: {e}")
-            return None
-    
-    def iter_trade_pages(self, symbol: str, start: datetime, end: datetime, page_limit: int = 10000):
+            wait = self.RETRY_BASE_SECONDS * 2 ** attempt
+            if attempt == self.MAX_RETRIES or (deadline is not None and time.monotonic() + wait >= deadline):
+                break
+            print(f"Rate limited, waiting {wait}s...")
+            time.sleep(wait)
+        print("Rate limited; giving up on this request")
+        return None
+
+    def iter_trade_pages(self, symbol: str, start: datetime, end: datetime, page_limit: int = 10000,
+                         deadline: Optional[float] = None):
         """
         Yield pages of SIP trades in [start, end), oldest first, following next_page_token.
 
         Yields (trades, ok). ok is False when a request failed, after which iteration stops.
+        Pages are requested lazily, so a caller that stops iterating requests no more.
         """
         endpoint = f"/v2/stocks/{symbol}/trades"
         params = {
@@ -164,34 +171,42 @@ class AlpacaStockClient:
             'sort': 'asc',
             'feed': 'sip',
         }
+        first_page = True
         while True:
-            response = self._request(endpoint, params)
+            response = self._request(endpoint, params, deadline)
             if response is None:
-                # A symbol Alpaca rejects outright (400/404/422) has no data to read;
-                # treat it as read so the session can complete. Other errors retry next run.
-                yield [], getattr(self._local, 'status', None) in (400, 404, 422)
+                # A symbol Alpaca rejects outright (400/404/422 on its first page) has no
+                # data to read; treat it as read so the session can complete. A failed
+                # continuation page, or any other error, is retried next run.
+                rejected = first_page and getattr(self._local, 'status', None) in (400, 404, 422)
+                yield [], rejected
                 return
+            first_page = False
             yield response.get('trades') or [], True
             token = response.get('next_page_token')
             if not token:
                 return
             params = {**params, 'page_token': token}
 
-    def get_quote_at(self, symbol: str, timestamp: datetime, lookback_seconds: int = 10) -> Tuple[Optional[Dict], bool]:
+    def get_quote_at(self, symbol: str, timestamp: str, lookback_seconds: int = 10,
+                     deadline: Optional[float] = None) -> Tuple[Optional[Dict], bool]:
         """
-        The last SIP quote at or before `timestamp`, looking back at most `lookback_seconds`.
+        The last SIP quote at or before `timestamp` (Alpaca RFC-3339, nanoseconds kept),
+        looking back at most `lookback_seconds`.
 
         Returns (quote or None, ok). ok is False when the request failed.
         """
         endpoint = f"/v2/stocks/{symbol}/quotes"
         params = {
-            'start': format_ts(timestamp - timedelta(seconds=lookback_seconds)),
-            'end': format_ts(timestamp),
+            'start': format_ts(parse_ts(timestamp) - timedelta(seconds=lookback_seconds)),
+            # The trade's own timestamp, not a microsecond-truncated copy, so a quote
+            # in the same microsecond but before the trade is still found.
+            'end': timestamp,
             'limit': 1,
             'sort': 'desc',
             'feed': 'sip',
         }
-        response = self._request(endpoint, params)
+        response = self._request(endpoint, params, deadline)
         if response is None:
             return None, False
         quotes = response.get('quotes') or []
@@ -209,10 +224,11 @@ def scan_ticker(client: 'AlpacaStockClient', ticker: str, session: SessionFile,
 
     Candidates are ordinary trades (see session_store.EXCLUDED_CONDITIONS) worth at least
     thresholds.minimum_value. The returned cursor is where the next run should resume:
-    the window end when every page was read, else the last trade timestamp read.
+    the window end when every page was read, else the last trade timestamp read. Nothing
+    is requested once `deadline` (time.monotonic()) has passed.
     """
-    result = {'ticker': ticker, 'candidates': [], 'closing_prints': [], 'cursor': None, 'raw_trades': 0, 'pages': 0,
-              'finished': False, 'error': False}
+    result = {'ticker': ticker, 'candidates': [], 'closing_prints': [], 'invalidated': [], 'cursor': None,
+              'raw_trades': 0, 'pages': 0, 'requested': False, 'finished': False, 'error': False}
     alpaca_ticker = convert_ticker_for_alpaca(ticker)
     if alpaca_ticker is None:
         # Deliberately skipped symbol: mark the session read so it can complete.
@@ -224,17 +240,23 @@ def scan_ticker(client: 'AlpacaStockClient', ticker: str, session: SessionFile,
         result['finished'] = True
         return result
     start, end = window
+    if time.monotonic() >= deadline:
+        return result  # queued behind the budget: untouched, counted as cut
     min_value = config['thresholds']['minimum_value']
     page_limit = config['collection'].get('page_limit', 10000)
 
+    result['requested'] = True
     last_ts = None
-    for trades, ok in client.iter_trade_pages(alpaca_ticker, start, end, page_limit):
+    for trades, ok in client.iter_trade_pages(alpaca_ticker, start, end, page_limit, deadline):
         if not ok:
             result['error'] = True
             break
         result['pages'] += 1
         result['raw_trades'] += len(trades)
         for trade in trades:
+            if is_invalidated(trade):
+                result['invalidated'].append(trade_key(trade))
+                continue
             if is_closing_print(trade):
                 result['closing_prints'].append(trade)
             value = (trade.get('s') or 0) * (trade.get('p') or 0)
@@ -275,24 +297,31 @@ def trade_record(ticker: str, stored: Dict) -> Dict:
     }
 
 
+def apply_unclassifiable_reason(stored: Dict, closing_price: Optional[float], regular_close: Optional[datetime]) -> None:
+    """
+    Label a stored trade UNKNOWN with its session_store.unclassifiable_reason, without a
+    request; or, when a reason no longer applies (the closing price changed), clear that
+    label so the trade is classified from a quote. Re-run every collection.
+    """
+    reason = unclassifiable_reason(stored, closing_price, regular_close)
+    if reason:
+        if stored.get('basis') != reason:
+            stored.update({'dir': 'UNKNOWN', 'conf': 0, 'basis': reason})
+    elif stored.get('basis') in UNCLASSIFIABLE_BASES:
+        for key in ('dir', 'conf', 'basis'):
+            stored.pop(key, None)
+
+
 def resolve_direction(client: 'AlpacaStockClient', ticker: str, stored: Dict, config: Dict,
-                      closing_price: Optional[float] = None) -> bool:
+                      deadline: Optional[float] = None) -> bool:
     """
     Classify a stored trade against the quote in force when it printed. Returns False on a failed request.
 
-    Sets stored 'basis': 'quote' (labelled from a quote), 'no_quote' (no quote within the
-    lookback), or the session_store.unclassifiable_reason for late reports and prints at the
-    closing auction price, which are left UNKNOWN without a quote request.
+    Sets stored 'basis': 'quote' (labelled from a quote) or 'no_quote' (no quote within the lookback).
     """
-    reason = unclassifiable_reason(stored, closing_price)
-    if reason:
-        stored['dir'] = 'UNKNOWN'
-        stored['conf'] = 0
-        stored['basis'] = reason
-        return True
     alpaca_ticker = convert_ticker_for_alpaca(ticker)
     direction_config = config.get('direction', {})
-    quote, ok = client.get_quote_at(alpaca_ticker, parse_ts(stored['t']), direction_config.get('quote_lookback_seconds', 10))
+    quote, ok = client.get_quote_at(alpaca_ticker, stored['t'], direction_config.get('quote_lookback_seconds', 10), deadline)
     if not ok:
         return False
     info = infer_trade_direction(
@@ -354,14 +383,14 @@ def generate_readme_section(config: Dict) -> Dict:
     """Generate the _README section for JSON outputs."""
     return {
         "title": "S&P 500 Stock Whale Trades",
-        "description": "Large stock trades detected over 5 trading days for S&P 500 constituents",
+        "description": "Large stock trades in the last complete NYSE sessions (see metadata.lookback_start/lookback_end) for S&P 500 constituents",
         "purpose": "Identify institutional-sized stock trades for sentiment analysis, particularly dark pool activity",
         "data_source": "Alpaca Markets Stock Trades API",
         "methodology": {
             "lookback_days": config['collection']['lookback_trading_days'],
             "lookback_type": "Trading days (excludes weekends and NYSE holidays)",
-            "threshold_approach": "Dynamic - starts at 5K shares/$1M minimum, steps up until <= 10 trades per ticker",
-            "threshold_logic": "Trade qualifies if shares >= threshold OR value >= threshold (OR logic)",
+            "threshold_approach": "Dynamic - starts at the $1M minimum value (scaled by ticker size), steps up the value tiers until <= 10 trades per ticker",
+            "threshold_logic": "Trade qualifies if its value (price x shares) >= the tier value and it is an ordinary trade (see metadata.excluded_trade_conditions); share counts are not used",
             "direction_inference": "Lee-Ready algorithm - compares trade price to bid/ask spread",
             "dark_pool_indicator": "Exchange code 'D' = FINRA ADF / Off-Exchange (institutional)",
             "max_trades_per_ticker": config['thresholds']['hard_max']
@@ -388,7 +417,7 @@ def generate_readme_section(config: Dict) -> Dict:
         },
         "dark_pool_context": config['interpretation']['dark_pool_context'],
         "tier_descriptions": config['interpretation']['tier_descriptions'],
-        "update_schedule": "Daily at Noon ET (mid-market) and 9 PM ET (post-market)"
+        "update_schedule": "Weekdays hourly at 13:20-22:20 UTC (8:20am-5:20pm EST / 9:20am-6:20pm EDT), plus 01:30 UTC after the 8pm ET close of extended hours"
     }
 
 
@@ -489,19 +518,7 @@ def build_summary_json(all_trades: Dict[str, List[Dict]],
     for ticker_trades in all_trades.values():
         flat_trades.extend(ticker_trades)
     
-    if not flat_trades:
-        return {
-            "_README": generate_readme_section(config),
-            "metadata": metadata,
-            "overall_sentiment": {"direction": "NEUTRAL", "message": "No whale trades found"},
-            "dark_pool_sentiment": {"direction": "NEUTRAL", "message": "No dark pool trades found"},
-            "sector_sentiment": {},
-            "top_bullish_trades": {"trades": []},
-            "top_bearish_trades": {"trades": []},
-            "tier_breakdown": {},
-            "exchange_breakdown": {}
-        }
-    
+    # No whale trades is a valid result: it gets the same shape, with zero totals.
     high_conf_threshold = config.get('direction', {}).get('high_confidence_threshold', 80)
     
     # Calculate overall sentiment
@@ -740,7 +757,8 @@ def collect_whale_trades(tickers: List[str], config: Dict, store: SessionStore,
     1. For each recent session not yet read to its end, read every ticker forward from its
        cursor (until the scan budget runs out) and keep its largest qualifying trades.
     2. Select each ticker's whale trades across the last lookback_trading_days sessions.
-    3. Classify selected trades that have no direction yet against the quote at print time.
+    3. Label trades no quote can classify (closing-price prints, late reports), then classify
+       the rest that have no direction yet against the quote at print time.
 
     Returns (all_trades, ticker_thresholds, metadata).
     """
@@ -763,8 +781,8 @@ def collect_whale_trades(tickers: List[str], config: Dict, store: SessionStore,
     keep_per_ticker = config['thresholds']['hard_max']
     workers = config['rate_limiting'].get('workers', 4)
 
-    calendar_days = get_nyse_trading_days(now - timedelta(days=lookback * 2 + 20), now)
-    trading_days = [d.date() if isinstance(d, datetime) else d for d in calendar_days]
+    regular_closes = get_nyse_regular_closes(now - timedelta(days=lookback * 2 + 20), now)
+    trading_days = sorted(regular_closes)
     sessions = recent_sessions(trading_days, now, lookback)
     session_files = {d: store.load(d) for d in sessions}
 
@@ -778,6 +796,7 @@ def collect_whale_trades(tickers: List[str], config: Dict, store: SessionStore,
     pages = 0
     errors = set()
     unfinished = set()
+    attempted = set()
     # Newest first: today's session stays current while older ones backfill with what is left.
     for session_date in reversed(sessions):
         session = session_files[session_date]
@@ -791,6 +810,7 @@ def collect_whale_trades(tickers: List[str], config: Dict, store: SessionStore,
             for future in as_completed(futures):
                 result = future.result()
                 ticker_session = session.ticker(result['ticker'])
+                ticker_session.remove_trades(result['invalidated'])
                 ticker_session.add_trades(result['candidates'], keep_per_ticker)
                 for trade in result['closing_prints']:
                     ticker_session.note_closing_print(trade)
@@ -798,6 +818,8 @@ def collect_whale_trades(tickers: List[str], config: Dict, store: SessionStore,
                     ticker_session.covered_through = result['cursor']
                 raw_trades += result['raw_trades']
                 pages += result['pages']
+                if result['requested']:
+                    attempted.add(result['ticker'])
                 if result['error']:
                     errors.add(result['ticker'])
                 elif not result['finished']:
@@ -807,11 +829,16 @@ def collect_whale_trades(tickers: List[str], config: Dict, store: SessionStore,
             print(f"Session {session_date}: read {pages:,} pages so far; "
                   f"{len(unfinished)} tickers cut by the budget, {len(errors)} with request errors")
 
+    # An Alpaca outage: every ticker read failed. Fail before anything is published over
+    # the last good view (the store is unchanged by failed reads).
+    assert_enough_succeeded(len(attempted - errors), len(attempted), label="stockwhales scan")
+
     # 2. Select across sessions: every complete session, plus the newest one while it is
     # still being read. A partly read older session would understate its activity.
     complete = {d for d in sessions if session_files[d].is_complete(tickers)}
     view = [d for d in sessions if d in complete]
-    if sessions and sessions[-1] not in complete and session_files[sessions[-1]].tickers:
+    if sessions and sessions[-1] not in complete and any(
+            t.covered_through for t in session_files[sessions[-1]].tickers.values()):
         view.append(sessions[-1])
     all_trades = {}
     ticker_thresholds = {}
@@ -819,9 +846,11 @@ def collect_whale_trades(tickers: List[str], config: Dict, store: SessionStore,
         records = []
         for d in view:
             ticker_session = session_files[d].tickers.get(ticker, TickerSession())
+            session_read = ticker_session.covered_through is not None and \
+                parse_ts(ticker_session.covered_through) >= session_files[d].window[1]
             for stored in ticker_session.trades:
                 record = trade_record(ticker, stored)
-                record['_closing_price'] = ticker_session.closing_price
+                record['_closing'] = (ticker_session.closing_price, regular_closes.get(d), session_read)
                 records.append(record)
         if not records:
             continue
@@ -830,24 +859,36 @@ def collect_whale_trades(tickers: List[str], config: Dict, store: SessionStore,
             all_trades[ticker] = selected
             ticker_thresholds[ticker] = threshold
 
-    # 3. Directions for selected trades that do not have one yet.
-    # Trades are read in time order, so a print after the close was read after the
-    # closing auction print and its session's closing price is already known.
-    pending = [(ticker, record['_stored'], record['_closing_price']) for ticker, records in all_trades.items()
-               for record in records if not record['_stored'].get('dir')]
+    # 3. Directions. First the free, deterministic labels (closing price, late report),
+    # re-checked every run because a session's closing price can first appear or change
+    # in a later run. Then quotes for the rest, largest first, within the run budget.
+    pending = []
+    deferred = 0
+    for ticker, records in all_trades.items():
+        for record in records:
+            stored = record['_stored']
+            closing_price, regular_close, session_read = record['_closing']
+            apply_unclassifiable_reason(stored, closing_price, regular_close)
+            if stored.get('dir'):
+                continue
+            if closing_price is None and not session_read and is_after_close_print(stored, regular_close):
+                # The closing auction print has not been read yet; it decides this trade.
+                deferred += 1
+                continue
+            pending.append((ticker, stored))
     pending.sort(key=lambda item: item[1].get('v', 0), reverse=True)
     resolved = 0
-    for ticker, stored, closing_price in pending:
+    for ticker, stored in pending:
         if time.monotonic() >= run_deadline:
             break
-        if resolve_direction(client, ticker, stored, config, closing_price):
+        if resolve_direction(client, ticker, stored, config, run_deadline):
             resolved += 1
     for session in session_files.values():
         store.save(session)
     for records in all_trades.values():
         for record in records:
             stored = record.pop('_stored')
-            record.pop('_closing_price', None)
+            record.pop('_closing', None)
             record['direction'] = stored.get('dir') or 'UNKNOWN'
             record['direction_confidence'] = stored.get('conf', 0)
             record['direction_basis'] = stored.get('basis')
@@ -875,7 +916,7 @@ def collect_whale_trades(tickers: List[str], config: Dict, store: SessionStore,
         "total_raw_trades_scanned": raw_trades,
         "pages_read": pages,
         "total_whale_trades": total_selected,
-        "direction_pending": len(pending) - resolved,
+        "direction_pending": len(pending) - resolved + deferred,
         # Selected trades left UNKNOWN, by direction_basis (closing_price, late_report, no_quote).
         "direction_unknown": dict(sorted(Counter(
             r['direction_basis'] for records in all_trades.values() for r in records
