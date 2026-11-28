@@ -36,6 +36,12 @@ jobs:
     # The collector stops at its own budget (config.yml run_budget_minutes: 28), leaving
     # time for setup and the artifact upload. Slow API scans never hold deanfi-data-repo.
     timeout-minutes: 40
+    # Shared with the options-whales collect job: both use the same Alpaca account and
+    # its 200 requests/minute limit, so their scans never overlap.
+    concurrency:
+      group: alpaca-api
+      queue: max
+      cancel-in-progress: false
     outputs:
       store_base: ${{ steps.store.outputs.base }}
 
