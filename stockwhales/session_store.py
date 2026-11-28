@@ -1,0 +1,202 @@
+"""
+Per-session store for stock whale trades.
+
+Alpaca's Basic plan allows 200 requests/minute and SIP data only once it is 15 minutes
+old, and its trades endpoint has no size filter, so one run cannot read a whole day of
+trades for 500 tickers. Hourly runs instead read each ticker forward from a cursor and
+keep that session's largest qualifying trades in one JSON file per NYSE session
+(deanfi-data stock-whales/sessions/YYYY-MM-DD.json). The published 5-session view is
+built from those files.
+"""
+
+import heapq
+import json
+from datetime import date, datetime, time, timezone
+from pathlib import Path
+from typing import Dict, Iterable, List, Optional
+from zoneinfo import ZoneInfo
+
+NEW_YORK = ZoneInfo("America/New_York")
+
+# Extended-hours day covered for each session, New York time.
+SESSION_OPEN_ET = time(4, 0)
+SESSION_CLOSE_ET = time(20, 0)
+
+# Trade conditions that are not a single buyer or seller trading at the market
+# (labels from Alpaca's market data FAQ condition table):
+#   O, Q, 5, 6, M, 9  opening/reopening/closing auction prints and official open/close
+#                     reports. The official reports repeat the auction print, and an
+#                     auction cross has no aggressor side.
+#   W, B              average price trade (B is "bunched" on tape C)
+#   4                 derivatively priced
+#   7, V              qualified contingent / contingent trade (legs of a combination)
+#   P                 prior reference price
+#   C, N, R           cash, next-day and seller settlement (negotiated terms)
+#   H                 price variation trade
+#   X                 cross trade
+EXCLUDED_CONDITIONS = frozenset({"O", "Q", "5", "6", "M", "9", "W", "B", "4", "7", "V", "P", "C", "N", "R", "H", "X"})
+
+
+def is_countable_trade(trade: Dict) -> bool:
+    """True when a raw Alpaca trade is an ordinary trade at the market."""
+    conditions = trade.get("c") or []
+    return not any(code.strip() in EXCLUDED_CONDITIONS for code in conditions if code)
+
+
+def session_window(session_date: date) -> tuple:
+    """UTC start and end of a session's extended-hours day."""
+    start = datetime.combine(session_date, SESSION_OPEN_ET, tzinfo=NEW_YORK)
+    end = datetime.combine(session_date, SESSION_CLOSE_ET, tzinfo=NEW_YORK)
+    return start.astimezone(timezone.utc), end.astimezone(timezone.utc)
+
+
+def parse_ts(value: str) -> datetime:
+    """Parse an Alpaca RFC-3339 timestamp (nanosecond precision is truncated)."""
+    text = value.replace("Z", "+00:00")
+    if "." in text:
+        head, rest = text.split(".", 1)
+        frac = rest
+        tz = ""
+        for sep in ("+", "-"):
+            if sep in rest:
+                frac, tz = rest.split(sep, 1)
+                tz = sep + tz
+                break
+        text = f"{head}.{frac[:6]}{tz}"
+    return datetime.fromisoformat(text)
+
+
+def format_ts(value: datetime) -> str:
+    return value.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+
+
+def compact_trade(trade: Dict, value: float) -> Dict:
+    """The fields kept per stored trade (Alpaca keys, plus value)."""
+    return {
+        "i": trade.get("i"),
+        "t": trade.get("t"),
+        "p": trade.get("p"),
+        "s": trade.get("s"),
+        "x": trade.get("x", ""),
+        "z": trade.get("z", ""),
+        "c": trade.get("c") or [],
+        "v": value,
+    }
+
+
+def trade_key(trade: Dict) -> tuple:
+    """Alpaca trade ids are unique per exchange."""
+    return (trade.get("x", ""), trade.get("i"))
+
+
+class TickerSession:
+    """One ticker's cursor and largest qualifying trades for one session."""
+
+    def __init__(self, covered_through: Optional[str] = None, trades: Optional[List[Dict]] = None):
+        self.covered_through = covered_through
+        self.trades = list(trades or [])
+
+    def add_trades(self, candidates: Iterable[Dict], keep: int) -> None:
+        """Merge candidates, drop duplicates by trade id, keep the `keep` largest by value."""
+        merged = {trade_key(t): t for t in self.trades}
+        for trade in candidates:
+            key = trade_key(trade)
+            # Keep the stored copy: it may already carry a direction lookup.
+            merged.setdefault(key, trade)
+        self.trades = heapq.nlargest(keep, merged.values(), key=lambda t: t.get("v", 0))
+
+    def to_json(self) -> Dict:
+        return {"covered_through": self.covered_through, "trades": self.trades}
+
+
+class SessionFile:
+    """All tickers for one NYSE session."""
+
+    def __init__(self, session_date: date, tickers: Optional[Dict[str, TickerSession]] = None):
+        self.session_date = session_date
+        self.tickers = tickers or {}
+
+    @property
+    def window(self) -> tuple:
+        return session_window(self.session_date)
+
+    def ticker(self, symbol: str) -> TickerSession:
+        if symbol not in self.tickers:
+            self.tickers[symbol] = TickerSession()
+        return self.tickers[symbol]
+
+    def is_complete(self, symbols: Iterable[str]) -> bool:
+        """Every symbol has been read through the end of the session window."""
+        end = self.window[1]
+        for symbol in symbols:
+            cursor = self.tickers.get(symbol, TickerSession()).covered_through
+            if cursor is None or parse_ts(cursor) < end:
+                return False
+        return True
+
+    def to_json(self) -> Dict:
+        start, end = self.window
+        return {
+            "session_date": self.session_date.isoformat(),
+            "window_start": format_ts(start),
+            "window_end": format_ts(end),
+            "tickers": {symbol: ts.to_json() for symbol, ts in sorted(self.tickers.items())},
+        }
+
+    @classmethod
+    def from_json(cls, data: Dict) -> "SessionFile":
+        tickers = {
+            symbol: TickerSession(entry.get("covered_through"), entry.get("trades"))
+            for symbol, entry in (data.get("tickers") or {}).items()
+        }
+        return cls(date.fromisoformat(data["session_date"]), tickers)
+
+
+class SessionStore:
+    """Directory of session files."""
+
+    def __init__(self, directory: Path):
+        self.directory = Path(directory)
+
+    def path(self, session_date: date) -> Path:
+        return self.directory / f"{session_date.isoformat()}.json"
+
+    def load(self, session_date: date) -> SessionFile:
+        path = self.path(session_date)
+        if path.exists():
+            return SessionFile.from_json(json.loads(path.read_text()))
+        return SessionFile(session_date)
+
+    def save(self, session: SessionFile) -> None:
+        self.directory.mkdir(parents=True, exist_ok=True)
+        # Compact JSON: the file is committed to deanfi-data every hour.
+        self.path(session.session_date).write_text(json.dumps(session.to_json(), separators=(",", ":")))
+
+    def prune(self, keep_dates: Iterable[date]) -> List[Path]:
+        """Delete session files for dates not in keep_dates."""
+        keep = {d.isoformat() for d in keep_dates}
+        removed = []
+        if not self.directory.exists():
+            return removed
+        for path in self.directory.glob("*.json"):
+            if path.stem not in keep:
+                path.unlink()
+                removed.append(path)
+        return removed
+
+
+def recent_sessions(trading_days: List[date], now: datetime, count: int) -> List[date]:
+    """The last `count` NYSE sessions whose window has started by `now`."""
+    started = [d for d in sorted(trading_days) if session_window(d)[0] <= now]
+    return started[-count:]
+
+
+def fetch_window(session: SessionFile, symbol: str, available_until: datetime) -> Optional[tuple]:
+    """The (start, end) still to read for a symbol, or None when it is caught up."""
+    window_start, window_end = session.window
+    cursor = session.tickers.get(symbol, TickerSession()).covered_through
+    start = parse_ts(cursor) if cursor else window_start
+    end = min(window_end, available_until)
+    if start >= end:
+        return None
+    return start, end

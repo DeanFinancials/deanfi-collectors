@@ -1,13 +1,16 @@
 name: Stock Whale Trades Collection
 
+# Hourly in market hours: each run reads every S&P 500 ticker forward from its cursor in
+# the session store (deanfi-data stock-whales/sessions/), so the 5-session view covers
+# whole sessions within Alpaca Basic's 200 requests/minute (stockwhales/README.md).
 on:
   schedule:
-    - cron: '30 17 * * 1-5'    # ~12:30pm ET (12:30pm EST / 1:30pm EDT)
-    - cron: '30 2 * * 2-6'     # ~9:30pm ET (9:30pm EST / 10:30pm EDT)
+    - cron: '20 13-22 * * 1-5'   # hourly, 8:20am-5:20pm EST / 9:20am-6:20pm EDT
+    - cron: '30 1 * * 2-6'       # 8:30pm EST / 9:30pm EDT: finish the day's after-hours window
   workflow_dispatch:
     inputs:
       test_mode:
-        description: 'Run in test mode (5 sample tickers only)'
+        description: 'Run in test mode (5 sample tickers only; does not touch the session store)'
         required: false
         default: false
         type: boolean
@@ -15,9 +18,6 @@ on:
 env:
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: "true"
   DATA_REPO: "${{ github.repository_owner }}/deanfi-data"
-  DATA_REPO_TOKEN: "${{ secrets.DATA_REPO_TOKEN }}"
-  ALPACA_API_KEY: "${{ secrets.ALPACA_API_KEY }}"
-  ALPACA_API_SECRET: "${{ secrets.ALPACA_API_SECRET }}"
 
 # Pushes to deanfi-data use DATA_REPO_TOKEN; GITHUB_TOKEN only reads this repo.
 permissions:
@@ -26,63 +26,116 @@ permissions:
 jobs:
   fetch-stock-whales:
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    # The collector stops scanning at its own budget (config.yml run_budget_minutes: 28).
+    timeout-minutes: 40
 
-    # Queue all data collectors to prevent git conflicts when writing to deanfi-data repo
+    # Slow API scans must not hold the shared data publication lock.
+    concurrency:
+      group: stock-whales-collection
+      queue: max
+      cancel-in-progress: false
+
+    env:
+      ALPACA_API_KEY: ${{ secrets.ALPACA_API_KEY }}
+      ALPACA_API_SECRET: ${{ secrets.ALPACA_API_SECRET }}
+
+    steps:
+      - name: Checkout collectors repo
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+
+      - name: Checkout session store
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          repository: ${{ env.DATA_REPO }}
+          token: ${{ secrets.DATA_REPO_TOKEN }}
+          path: data-cache
+          sparse-checkout: stock-whales/sessions
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
+        with:
+          python-version: '3.11'
+          cache: 'pip'
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Fetch stock whale trades
+        # Inputs arrive as data through env, never interpolated into the script.
+        env:
+          TEST_MODE: ${{ inputs.test_mode }}
+        run: |
+          set -euo pipefail
+          mkdir -p stockwhales/sessions
+          ARGS=()
+          if [ "${TEST_MODE:-false}" = "true" ]; then
+            # Test runs use an empty local store and never publish sessions.
+            ARGS+=(--test)
+            echo "🧪 Running in TEST mode (5 sample tickers)"
+          else
+            mkdir -p data-cache/stock-whales/sessions
+            cp -a data-cache/stock-whales/sessions/. stockwhales/sessions/
+          fi
+
+          cd stockwhales
+          echo "🐋 Starting stock whale collection..."
+          python fetch_stock_whales.py --store-dir sessions "${ARGS[@]}"
+          echo "✅ Stock whale collection complete"
+
+      - name: Preserve collected outputs
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: stock-whales-${{ github.run_id }}
+          path: |
+            stockwhales/*.json
+            stockwhales/sessions/
+          if-no-files-found: error
+          retention-days: 1
+          overwrite: true
+
+  publish-stock-whales:
+    needs: fetch-stock-whales
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    # Only the short publication job serializes with other data writers.
     concurrency:
       group: deanfi-data-repo
       queue: max
       cancel-in-progress: false
-    
+    env:
+      TEST_MODE: ${{ inputs.test_mode }}
     steps:
-      - name: Checkout collectors repo
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
-      
       - name: Checkout data repo
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
           repository: ${{ env.DATA_REPO }}
           token: ${{ secrets.DATA_REPO_TOKEN }}
           path: data-cache
-      
-      - name: Set up Python
-        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
+
+      - name: Restore collected outputs
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
         with:
-          python-version: '3.11'
-          cache: 'pip'
-      
-      - name: Install dependencies
-        run: pip install -r requirements.txt
-      
-      - name: Fetch stock whale trades
-        continue-on-error: true
-        # Inputs arrive as data through env, never interpolated into the script.
-        env:
-          TEST_MODE: ${{ inputs.test_mode }}
-        run: |
-          cd stockwhales
+          name: stock-whales-${{ github.run_id }}
+          path: stockwhales
 
-          ARGS=()
-          if [ "${TEST_MODE:-false}" = "true" ]; then
-            ARGS+=(--test)
-            echo "🧪 Running in TEST mode (5 sample tickers)"
-          fi
-
-          echo "🐋 Starting stock whale collection..."
-          python fetch_stock_whales.py "${ARGS[@]}"
-          echo "✅ Stock whale collection complete"
-      
       - name: Copy output to data repo
         run: |
+          set -euo pipefail
           mkdir -p data-cache/stock-whales
-          cp stockwhales/*.json data-cache/stock-whales/ 2>/dev/null || true
+          cp stockwhales/*.json data-cache/stock-whales/
+          if [ "${TEST_MODE:-false}" != "true" ]; then
+            # Replace the store, so sessions the collector pruned are deleted too.
+            rm -rf data-cache/stock-whales/sessions
+            mkdir -p data-cache/stock-whales/sessions
+            cp -a stockwhales/sessions/. data-cache/stock-whales/sessions/
+          fi
           echo "📦 Output files:"
-          ls -la data-cache/stock-whales/
+          ls -la data-cache/stock-whales/ data-cache/stock-whales/sessions/
 
       - name: Update data freshness
         run: |
           python3 << 'EOF'
-          import json, os
+          import json
           from datetime import datetime, timezone
           from pathlib import Path
 
@@ -106,59 +159,46 @@ jobs:
           EOF
 
       - name: Commit and push to data repo
+        env:
+          EVENT_NAME: ${{ github.event_name }}
         run: |
           cd data-cache
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
-          git add stock-whales/ data_freshness.json
-          
+          git add -A stock-whales/ data_freshness.json
+
           if git diff --staged --quiet; then
             echo "No changes to commit"
           else
-            # Determine run type for commit message
-            if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
-              RUN_TYPE="manual"
-            else
-              HOUR=$(date -u +%H)
-              if [ "$HOUR" -ge "15" ] && [ "$HOUR" -le "18" ]; then
-                RUN_TYPE="mid-market"
-              else
-                RUN_TYPE="post-market"
-              fi
-            fi
-            
+            if [ "$EVENT_NAME" = "workflow_dispatch" ]; then RUN_TYPE="manual"; else RUN_TYPE="scheduled"; fi
             git commit -m "🐋 Stock whale trades update ($RUN_TYPE) - $(date -u +'%Y-%m-%d %H:%M UTC')"
             git pull --rebase origin main
             git push
             echo "✅ Changes pushed to data repo"
           fi
-      
+
       - name: Summary
         if: always()
         run: |
-          echo "## 🐋 Stock Whale Collection Summary" >> $GITHUB_STEP_SUMMARY
-          echo "" >> $GITHUB_STEP_SUMMARY
-          if [ -f "data-cache/stock-whales/stock_whale_summary.json" ]; then
-            echo "- **Generated**: $(date -u +'%Y-%m-%d %H:%M UTC')" >> $GITHUB_STEP_SUMMARY
-            # Extract stats using Python
-            TICKERS=$(python3 -c "import json; d=json.load(open('data-cache/stock-whales/stock_whale_summary.json')); print(d.get('metadata',{}).get('tickers_scanned','N/A'))")
-            WHALES=$(python3 -c "import json; d=json.load(open('data-cache/stock-whales/stock_whale_summary.json')); print(d.get('metadata',{}).get('tickers_with_whales','N/A'))")
-            TRADES=$(python3 -c "import json; d=json.load(open('data-cache/stock-whales/stock_whale_summary.json')); print(d.get('metadata',{}).get('total_whale_trades','N/A'))")
-            SENTIMENT=$(python3 -c "import json; d=json.load(open('data-cache/stock-whales/stock_whale_summary.json')); print(d.get('overall_sentiment',{}).get('direction','N/A'))")
-            BUY_SELL=$(python3 -c "import json; d=json.load(open('data-cache/stock-whales/stock_whale_summary.json')); print(d.get('overall_sentiment',{}).get('buy_sell_ratio','N/A'))")
-            DP_COUNT=$(python3 -c "import json; d=json.load(open('data-cache/stock-whales/stock_whale_summary.json')); print(d.get('dark_pool_sentiment',{}).get('trade_count','N/A'))")
-            DP_PCT=$(python3 -c "import json; d=json.load(open('data-cache/stock-whales/stock_whale_summary.json')); print(d.get('dark_pool_sentiment',{}).get('pct_of_whale_volume','N/A'))")
-            DP_SENTIMENT=$(python3 -c "import json; d=json.load(open('data-cache/stock-whales/stock_whale_summary.json')); print(d.get('dark_pool_sentiment',{}).get('direction','N/A'))")
-            echo "- **Tickers Scanned**: $TICKERS" >> $GITHUB_STEP_SUMMARY
-            echo "- **Tickers with Whales**: $WHALES" >> $GITHUB_STEP_SUMMARY
-            echo "- **Total Whale Trades**: $TRADES" >> $GITHUB_STEP_SUMMARY
-            echo "- **Overall Sentiment**: $SENTIMENT" >> $GITHUB_STEP_SUMMARY
-            echo "- **Buy/Sell Ratio**: $BUY_SELL" >> $GITHUB_STEP_SUMMARY
-            echo "" >> $GITHUB_STEP_SUMMARY
-            echo "### 🌑 Dark Pool Activity" >> $GITHUB_STEP_SUMMARY
-            echo "- **Dark Pool Trades**: $DP_COUNT" >> $GITHUB_STEP_SUMMARY
-            echo "- **Dark Pool % of Volume**: $DP_PCT%" >> $GITHUB_STEP_SUMMARY
-            echo "- **Dark Pool Sentiment**: $DP_SENTIMENT" >> $GITHUB_STEP_SUMMARY
-          else
-            echo "⚠️ Summary file not found" >> $GITHUB_STEP_SUMMARY
-          fi
+          python3 << 'EOF' >> "$GITHUB_STEP_SUMMARY"
+          import json
+          from pathlib import Path
+
+          path = Path('data-cache/stock-whales/stock_whale_summary.json')
+          print("## 🐋 Stock Whale Collection Summary\n")
+          if not path.exists():
+              print("⚠️ Summary file not found")
+          else:
+              d = json.loads(path.read_text())
+              m, o, dp = d.get('metadata', {}), d.get('overall_sentiment', {}), d.get('dark_pool_sentiment', {})
+              print(f"- **Window**: {m.get('lookback_start')} to {m.get('lookback_end')} ({m.get('trading_days')} sessions)")
+              for s in m.get('sessions', []):
+                  status = 'complete' if s.get('complete') else 'in progress'
+                  print(f"  - {s.get('date')}: {status}, {s.get('tickers_read')} tickers read{'' if s.get('in_view') else ' (not in view yet)'}")
+              print(f"- **Pages read this run**: {m.get('pages_read')} ({m.get('total_raw_trades_scanned')} trades); "
+                    f"tickers cut by budget: {m.get('tickers_cut_by_budget')}, request errors: {m.get('tickers_skipped')}")
+              print(f"- **Whale trades**: {m.get('total_whale_trades')} across {m.get('tickers_with_whales')} tickers; "
+                    f"directions pending: {m.get('direction_pending')}")
+              print(f"- **Overall**: {o.get('direction')} (buy/sell {o.get('buy_sell_ratio')})")
+              print(f"- **Dark pool**: {dp.get('trade_count')} trades, {dp.get('pct_of_whale_volume')}% of whale value")
+          EOF

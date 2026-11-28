@@ -51,18 +51,18 @@ See `config.yml` for all configurable parameters:
 
 ### Thresholds
 
-A trade qualifies as a "whale" if it meets **EITHER** condition (OR logic):
-- **Shares** ≥ threshold, OR
-- **Value** ≥ threshold
+A trade qualifies as a "whale" when it is an ordinary trade and its **value** is at least the tier threshold. The tier `shares` fields in `config.yml` are not used for selection: a share count alone let sub-$1M trades of cheap stocks qualify.
 
-| Tier | Shares | Value |
-|------|--------|-------|
-| 1 (min) | 5,000 | $1,000,000 |
-| 2 | 10,000 | $2,500,000 |
-| 3 | 25,000 | $5,000,000 |
-| 4 | 50,000 | $10,000,000 |
-| 5 | 100,000 | $25,000,000 |
-| ... | Higher tiers | ... |
+Excluded prints (`session_store.EXCLUDED_CONDITIONS`): opening, reopening and closing auction prints and official open/close reports (`O Q 5 6 M 9`; the official reports repeat the auction print and an auction has no aggressor), average-price (`W B`), derivatively priced (`4`), contingent and qualified contingent (`7 V`), prior reference price (`P`), cash/next-day/seller settlement (`C N R`), price variation (`H`) and cross (`X`) trades. Duplicate reports of one trade are dropped by exchange and trade id.
+
+| Tier | Value |
+|------|-------|
+| 1 (min) | $1,000,000 |
+| 2 | $2,500,000 |
+| 3 | $5,000,000 |
+| 4 | $10,000,000 |
+| 5 | $25,000,000 |
+| ... | Higher tiers |
 
 ### Tier Labels
 
@@ -73,10 +73,18 @@ A trade qualifies as a "whale" if it meets **EITHER** condition (OR logic):
 | Whale | $5M - $10M | 🐋🐋 Whale |
 | Mega Whale | $10M+ | 🐋🐋🐋 Mega Whale |
 
-### Lookback Period
+### Sessions and the session store
 
-- **5 trading days** (excludes weekends and NYSE holidays)
-- Uses `pandas_market_calendars` for accurate holiday detection
+The view covers the last **5 NYSE sessions**, each the 4:00am-8:00pm ET extended-hours day.
+
+Alpaca's Basic plan allows 200 requests/minute and SIP data only once it is 15 minutes old, and the trades endpoint has no size filter, so one run cannot read a whole session for 500 tickers. The workflow runs hourly in market hours plus once after 8pm ET. Each run:
+
+1. Reads every ticker forward from its cursor to 16 minutes ago, newest session first, paging through every trade, until `scan_budget_minutes`. A ticker cut by the budget resumes from the last trade read.
+2. Keeps each session's 20 largest qualifying trades per ticker in `sessions/YYYY-MM-DD.json` (published to deanfi-data `stock-whales/sessions/`; `keep_sessions` files are kept).
+3. Selects whale trades from every **complete** session plus the newest session while it is still being read. A partly read older session stays out, so a slow backfill never understates a day.
+4. Classifies selected trades that have no direction yet (see Direction Inference), until `run_budget_minutes`. Directions are stored, so each trade is looked up once.
+
+`metadata.lookback_start`/`lookback_end` are the first and last session dates in the view and `trading_days` is their count, so after a gap the label shows fewer sessions rather than claiming five. `metadata.sessions` lists each session's status, and `direction_pending` counts selected trades still unclassified (they count as NEUTRAL until resolved).
 
 ## Output Files
 
@@ -191,15 +199,15 @@ S&P 500 Tickers (via shared/spx_universe.py)
        ▼
 fetch_stock_whales.py
        │
-       ├─► Alpaca /v2/stocks/{symbol}/trades (trade history)
-       └─► Alpaca /v2/stocks/{symbol}/quotes (for direction inference)
+       ├─► Alpaca /v2/stocks/{symbol}/trades (every page since the cursor, SIP feed)
+       │        └─► sessions/YYYY-MM-DD.json (cursor + 20 largest qualifying trades per ticker)
        │
        ▼
-Dynamic Threshold Selection
+Dynamic Threshold Selection across the sessions in view
 (step up until ≤10 trades per ticker)
        │
        ▼
-Direction Inference (Lee-Ready)
+Direction Inference: /v2/stocks/{symbol}/quotes, last quote ≤10s before each selected trade
        │
        ▼
    [Split Output]
@@ -225,9 +233,9 @@ Direction Inference (Lee-Ready)
 
 ### Rate limiting
 
-- Collector respects 180 requests/minute limit
+- Collector respects 180 requests/minute across `workers` threads (`rate_limiting` in config)
 - Will automatically wait if rate limited
-- Reduce ticker count or increase `batch_delay` in config
+- If sessions stay incomplete (`metadata.sessions`, `tickers_cut_by_budget` in the run summary), the hourly runs are not keeping up: raise `scan_budget_minutes` within the workflow timeout
 
 ### Missing tickers
 

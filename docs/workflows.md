@@ -18,7 +18,7 @@ Cron is UTC. ET equivalents drift by an hour with daylight saving time unless no
 | `earnings-surprises.yml` | `5 4 * * 2-6` | weeknights | 20 | earnings-surprises |
 | `sp-growth.yml` | `15 4 * * 2-6` | weeknights | 30 | sp100growth, sp500growth |
 | `options-whales.yml` | `30 16 * * 1-5`, `0 2 * * 2-6` | ~midday and ~9pm | 45 collect + 5 publish | options-whales |
-| `stock-whales.yml` | `30 17 * * 1-5`, `30 2 * * 2-6` | ~12:30pm and ~9:30pm | 20 | stock-whales |
+| `stock-whales.yml` | `20 13-22 * * 1-5`, `30 1 * * 2-6` | hourly in market hours, plus after 8pm ET | 40 collect + 5 publish | stock-whales (summary, trades, `sessions/` store) |
 | `support-resistence.yml` | `0 9 * * 1-5`, `0 10 * * 1-5` | weekdays 5am ET (DST-gated) | 5 gate + 15 | supportresistence |
 | `education-facts.yml` | `0 4 * * 4` | weekly, Wed night | 15 | education/facts.json |
 | `gsc-topics.yml` | `15 4 * * 1,4` | Sun and Wed nights | 10 | education/topics.json |
