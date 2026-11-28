@@ -32,6 +32,7 @@ Break these only when the task explicitly changes them.
 - Secrets come from GitHub Secrets or environment variables only; never hardcode or log them.
 - Cloudflare R2 is downstream: deanfi-data's sync-to-r2 workflow mirrors it. Nothing here writes to R2 or reads data back from it.
 - Each rule has one home. Link to it instead of copying it into another doc.
+- Agents commit and push straight to `main`: no feature branches or pull requests. The branch-and-PR steps in `.github/CONTRIBUTING.md` are for outside contributors working from forks.
 
 ## Docs map
 

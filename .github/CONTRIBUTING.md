@@ -14,6 +14,8 @@ Collectors need the API keys listed in [docs/workflows.md](../docs/workflows.md#
 
 ## Make a change
 
+These steps are for outside contributors. The maintainer and their coding agents push to `main` directly (see `AGENTS.md`).
+
 1. Branch from `main`.
 2. Follow [docs/requirements.md](../docs/requirements.md) and the existing patterns in the collector you touch.
 3. Run the tests: `python3 -m pytest -q` (and `node --test scheduler/next-run.test.mjs` if you touch `scheduler/`).
