@@ -28,7 +28,8 @@ jobs:
   fetch-options-whales:
     runs-on: ubuntu-latest
     # Slow API scans must not hold the shared data publication lock.
-    timeout-minutes: 45
+    # Full pagination needs ~7k-12k Alpaca requests at <=180/min.
+    timeout-minutes: 90
 
     concurrency:
       group: options-whales-collection

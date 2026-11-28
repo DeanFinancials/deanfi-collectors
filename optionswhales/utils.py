@@ -2,7 +2,6 @@
 Options Whale Collector Utilities
 
 Helper functions for:
-- Trading day calculations (using NYSE calendar)
 - Dynamic threshold optimization
 - Sweep detection
 - Rate limiting
@@ -11,20 +10,13 @@ Helper functions for:
 """
 
 import re
+import threading
 import time
-from datetime import datetime, timedelta
+from datetime import datetime
 from typing import Optional, List, Dict, Tuple, Any
 from collections import defaultdict
 from functools import wraps
 from shared.sector_mapping import get_sector
-
-# Try to import pandas_market_calendars for NYSE trading days
-try:
-    import pandas_market_calendars as mcal
-    HAS_MARKET_CALENDAR = True
-except ImportError:
-    HAS_MARKET_CALENDAR = False
-    print("Warning: pandas_market_calendars not installed. Using fallback trading day calculation.")
 
 import pandas as pd
 
@@ -100,80 +92,6 @@ def convert_ticker_from_alpaca(ticker: str) -> str:
 
 
 # =============================================================================
-# TRADING DAY UTILITIES
-# =============================================================================
-
-def get_nyse_trading_days(start_date: datetime, end_date: datetime) -> List[datetime]:
-    """
-    Get list of NYSE trading days between start and end dates.
-    
-    Uses pandas_market_calendars for accurate holiday detection.
-    Falls back to simple weekday calculation if not available.
-    
-    Args:
-        start_date: Start of date range
-        end_date: End of date range
-        
-    Returns:
-        List of datetime objects representing trading days
-    """
-    if HAS_MARKET_CALENDAR:
-        nyse = mcal.get_calendar('NYSE')
-        schedule = nyse.schedule(start_date=start_date, end_date=end_date)
-        return [d.to_pydatetime() for d in schedule.index]
-    else:
-        # Fallback: use pandas business days (doesn't account for holidays)
-        dates = pd.bdate_range(start=start_date, end=end_date)
-        return [d.to_pydatetime() for d in dates]
-
-
-def get_lookback_start_date(trading_days: int = 5) -> datetime:
-    """
-    Calculate the start date for a given number of trading days lookback.
-    
-    Args:
-        trading_days: Number of trading days to look back
-        
-    Returns:
-        Start datetime for the lookback period
-    """
-    end_date = datetime.now()
-    
-    if HAS_MARKET_CALENDAR:
-        nyse = mcal.get_calendar('NYSE')
-        # Get more days than needed to ensure we have enough trading days
-        buffer_days = trading_days * 2 + 10
-        start_buffer = end_date - timedelta(days=buffer_days)
-        schedule = nyse.schedule(start_date=start_buffer, end_date=end_date)
-        
-        if len(schedule) >= trading_days:
-            # Return the date 'trading_days' ago
-            return schedule.index[-(trading_days)].to_pydatetime()
-        else:
-            # Not enough trading days in range, return earliest
-            return schedule.index[0].to_pydatetime()
-    else:
-        # Fallback: rough estimate (add buffer for weekends)
-        calendar_days = int(trading_days * 1.5)
-        return end_date - timedelta(days=calendar_days)
-
-
-def get_trading_day_count(start_date: datetime, end_date: datetime) -> int:
-    """
-    Count the number of trading days between two dates.
-    
-    Args:
-        start_date: Start date
-        end_date: End date
-        
-    Returns:
-        Number of trading days
-    """
-    trading_days = get_nyse_trading_days(start_date, end_date)
-    return len(trading_days)
-
-
-# =============================================================================
 # OPTION SYMBOL PARSING
 # =============================================================================
 
@@ -222,19 +140,28 @@ def parse_option_symbol(symbol: str) -> Optional[Dict[str, Any]]:
     }
 
 
-def calculate_days_to_expiration(expiration: datetime) -> Optional[int]:
+def calculate_days_to_expiration(expiration: datetime, trade_timestamp: Optional[str] = None) -> Optional[int]:
     """
-    Calculate days to expiration from today.
-    
+    Calculate calendar days from the trade's New York date to expiration.
+
     Args:
         expiration: Expiration datetime
-        
+        trade_timestamp: RFC-3339 trade time; today when missing or unparseable
+
     Returns:
         Number of days until expiration, or None if invalid
     """
     if expiration is None:
         return None
-    return (expiration - datetime.now()).days
+    trade_date = None
+    if trade_timestamp:
+        try:
+            trade_date = pd.Timestamp(trade_timestamp).tz_convert('America/New_York').date()
+        except (ValueError, TypeError):
+            trade_date = None
+    if trade_date is None:
+        trade_date = datetime.now().date()
+    return (expiration.date() - trade_date).days
 
 
 def calculate_moneyness(stock_price: float, strike: float, option_type: str, 
@@ -504,7 +431,7 @@ def detect_sweeps(trades: List[Dict], time_window_seconds: int = 60,
                 # Determine sweep sentiment
                 call_premium = sum(t.get('premium', 0) for t in cluster if t.get('type') == 'CALL')
                 put_premium = sum(t.get('premium', 0) for t in cluster if t.get('type') == 'PUT')
-                sentiment = 'BULLISH' if call_premium >= put_premium else 'BEARISH'
+                sentiment = sentiment_direction(call_premium, put_premium)
                 
                 # Mark individual trades as part of sweep
                 for trade in cluster:
@@ -561,9 +488,14 @@ class RateLimiter:
         self.min_delay = min_delay_seconds
         self.request_times: List[float] = []
         self.last_request_time: float = 0
+        self._lock = threading.Lock()
     
     def wait_if_needed(self):
-        """Wait if necessary to stay within rate limits."""
+        """Wait if necessary to stay within rate limits (safe across threads)."""
+        with self._lock:
+            self._wait_locked()
+
+    def _wait_locked(self):
         current_time = time.time()
         
         # Enforce minimum delay between requests
@@ -617,6 +549,30 @@ def rate_limited(limiter: RateLimiter):
 # SENTIMENT CALCULATIONS
 # =============================================================================
 
+# One rule for overall, big-whale, sector, per-ticker and sweep sentiment.
+# call_put_ratio = call premium / put premium; the bounds themselves are NEUTRAL.
+BULLISH_CALL_PUT_RATIO = 1.25
+BEARISH_CALL_PUT_RATIO = 0.8
+
+
+def sentiment_direction(call_premium: float, put_premium: float) -> str:
+    """
+    Classify call vs put premium as BULLISH, BEARISH or NEUTRAL.
+
+    BULLISH when calls / puts > 1.25, BEARISH when < 0.8, else NEUTRAL.
+    With no put premium the ratio is unbounded: any call premium is BULLISH,
+    and no premium at all is NEUTRAL.
+    """
+    if put_premium <= 0:
+        return 'BULLISH' if call_premium > 0 else 'NEUTRAL'
+    ratio = call_premium / put_premium
+    if ratio > BULLISH_CALL_PUT_RATIO:
+        return 'BULLISH'
+    if ratio < BEARISH_CALL_PUT_RATIO:
+        return 'BEARISH'
+    return 'NEUTRAL'
+
+
 def calculate_sentiment(trades: List[Dict]) -> Dict[str, Any]:
     """
     Calculate overall sentiment from a list of trades.
@@ -645,14 +601,9 @@ def calculate_sentiment(trades: List[Dict]) -> Dict[str, Any]:
             'net_premium': 0
         }
     
-    if call_premium > put_premium:
-        direction = 'BULLISH'
-    elif put_premium > call_premium:
-        direction = 'BEARISH'
-    else:
-        direction = 'NEUTRAL'
-    # Always calls / puts, as the field name and README say (< 1 = put-heavy).
-    ratio = call_premium / put_premium if put_premium > 0 else float('inf')
+    direction = sentiment_direction(call_premium, put_premium)
+    # Always calls / puts (< 1 = put-heavy); null when there is no put premium.
+    ratio = call_premium / put_premium if put_premium > 0 else None
     
     return {
         'direction': direction,
@@ -660,7 +611,7 @@ def calculate_sentiment(trades: List[Dict]) -> Dict[str, Any]:
         'put_count': len(puts),
         'call_premium': call_premium,
         'put_premium': put_premium,
-        'call_put_ratio': round(ratio, 2) if ratio != float('inf') else None,
+        'call_put_ratio': round(ratio, 2) if ratio is not None else None,
         'net_premium': call_premium - put_premium
     }
 

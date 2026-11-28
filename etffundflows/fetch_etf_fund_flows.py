@@ -390,6 +390,51 @@ def compute_flow(aum_t: Optional[float], aum_prev: Optional[float], r_t: Optiona
     return aum_t - (aum_prev * r_t)
 
 
+def staleness_warnings(
+    aum: Optional[float],
+    nav: Optional[float],
+    updated_at: Optional[str],
+    prior: Optional[dict],
+) -> List[str]:
+    """Name the inputs that make this point's flows unmeasured.
+
+    A flow is only AUM_t - AUM_{t-1} * R_t when both AUM readings are fresh. A
+    provider that keeps serving one AUM value (yfinance totalAssets can sit
+    unchanged for weeks) turns the formula into -AUM * return, a market move
+    reported as a flow. The first fresh reading after a stale run is no better:
+    its AUM jump spans several sessions but R_t covers one.
+
+    - ``stale_aum``: AUM equals the prior AUM, or the AUM/NAV timestamp is not
+      newer than the prior point's. Nulls both flows.
+    - ``prior_aum_stale``: the prior point was ``stale_aum``. Nulls both flows.
+    - ``stale_nav``: NAV equals the prior NAV, so NAV_t/NAV_{t-1} is not a
+      measured return. Nulls flow_nav.
+    - ``prior_nav_stale``: the prior point was ``stale_nav``. Nulls flow_nav.
+    """
+    if not prior:
+        return []
+    warnings: List[str] = []
+    prior_warnings = prior.get("warnings") or []
+    aum_prev = safe_float(prior.get("aum"))
+    nav_prev = safe_float(prior.get("nav"))
+    prev_updated = prior.get("aum_nav_updated_at")
+    if aum is not None and aum_prev is not None and (
+        aum == aum_prev or (updated_at and prev_updated and updated_at <= prev_updated)
+    ):
+        warnings.append("stale_aum")
+    if "stale_aum" in prior_warnings:
+        warnings.append("prior_aum_stale")
+    if nav is not None and nav_prev is not None and nav == nav_prev:
+        warnings.append("stale_nav")
+    if "stale_nav" in prior_warnings:
+        warnings.append("prior_nav_stale")
+    return warnings
+
+
+AUM_STALE_WARNINGS = {"stale_aum", "prior_aum_stale"}
+NAV_STALE_WARNINGS = {"stale_nav", "prior_nav_stale"}
+
+
 def build_readme_block() -> dict:
     return {
         "title": "ETF Fund Flows (Derived)",
@@ -404,8 +449,22 @@ def build_readme_block() -> dict:
                 "Close prices are sourced from yfinance in a batched request to minimize API calls.",
                 "Optional fallbacks can be configured (e.g., Alpha Vantage ETF_PROFILE provides net_assets).",
                 "Differences vs paid providers can occur (NAV vs close basis, corporate actions, smoothing around holidays).",
+                "A flow is null when its inputs are stale. stale_aum (AUM unchanged from the prior point, or AUM/NAV timestamp not newer) and prior_aum_stale (the prior point was stale_aum) null both flows; stale_nav (NAV unchanged) and prior_nav_stale null flow_nav.",
             ],
         },
+    }
+
+
+def agg_readme(group_key: str) -> dict:
+    return {
+        "title": f"ETF Fund Flows Aggregates ({group_key})",
+        "description": f"Daily aggregate AUM and derived flows grouped by {group_key}.",
+        "formula": (
+            "For each date and group: sum(AUM), sum(flow_nav), sum(flow_close). Flow sums cover only "
+            "tickers with a valid flow (tickers_with_flow_nav / tickers_with_flow_close); a sum with none "
+            "is null. tickers_with_stale_aum counts tickers whose flows were nulled for stale AUM "
+            "(stale_aum or prior_aum_stale)."
+        ),
     }
 
 
@@ -438,6 +497,7 @@ def aggregate_points(points: List[dict], key_name: str) -> dict:
                 "tickers_with_aum": 0,
                 "tickers_with_flow_nav": 0,
                 "tickers_with_flow_close": 0,
+                "tickers_with_stale_aum": 0,
             },
         )
 
@@ -450,6 +510,8 @@ def aggregate_points(points: List[dict], key_name: str) -> dict:
             agg["tickers_with_aum"] += 1
 
         agg["tickers"] += 1
+        if AUM_STALE_WARNINGS.intersection(p.get("warnings") or []):
+            agg["tickers_with_stale_aum"] += 1
 
         if flow_nav is not None:
             agg["flow_nav"] += flow_nav
@@ -675,11 +737,16 @@ def main() -> int:
         r_nav = (nav / nav_prev) if (nav is not None and nav_prev is not None and nav_prev != 0) else None
         r_close = (close_t / close_prev) if (close_t is not None and close_prev is not None and close_prev != 0) else None
 
-        flow_nav = compute_flow(aum, aum_prev, r_nav)
-        flow_close = compute_flow(aum, aum_prev, r_close)
+        stale = staleness_warnings(aum, nav, updated_at, prior)
+        aum_stale = bool(AUM_STALE_WARNINGS.intersection(stale))
+        nav_stale = bool(NAV_STALE_WARNINGS.intersection(stale))
+        # Stale inputs give no flow at all rather than a market move posing as one.
+        flow_nav = None if (aum_stale or nav_stale) else compute_flow(aum, aum_prev, r_nav)
+        flow_close = None if aum_stale else compute_flow(aum, aum_prev, r_close)
 
         warnings: List[str] = []
         warnings.extend(provider_warnings)
+        warnings.extend(stale)
         if aum is None or nav is None:
             warnings.append("missing_aum_or_nav")
         if close_t is None:
@@ -763,16 +830,13 @@ def main() -> int:
         def write_agg(prefix: str, group_key: str) -> None:
             agg_path = out_dir / f"{prefix}_{mkey}.json"
             existing = read_monthly_json(agg_path) or {
-                "_README": {
-                    "title": f"ETF Fund Flows Aggregates ({group_key})",
-                    "description": f"Daily aggregate AUM and derived flows grouped by {group_key}.",
-                    "formula": "For each date and group: sum(AUM), sum(flow_nav), sum(flow_close).",
-                },
+                "_README": agg_readme(group_key),
                 "metadata": {**base_meta, "group_by": group_key},
                 "data": {"daily": []},
             }
 
-            # Refresh metadata on existing aggregate files.
+            # Refresh docs and metadata on existing aggregate files.
+            existing["_README"] = agg_readme(group_key)
             existing["metadata"] = {**base_meta, "group_by": group_key}
 
             # Compute groups for this session date only

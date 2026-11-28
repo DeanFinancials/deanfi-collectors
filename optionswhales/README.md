@@ -14,7 +14,8 @@ This collector scans the entire S&P 500 for significant options activity, identi
 
 ## Features
 
-- **Smart 5-day lookback**: Uses NYSE trading calendar to skip weekends and holidays
+- **5-session lookback**: The last 5 completed NYSE sessions (`shared/market_sessions.py`); a session counts once it has closed, early closes included. Trades are fetched from the first session's open to the last session's close, and `lookback_start`/`lookback_end` are those session dates
+- **Full contract coverage**: Contracts come from Alpaca's contracts endpoint (`/v2/options/contracts`, active plus contracts that expired inside the lookback); chain snapshots and trades are paged until `next_page_token` is null
 - **Dynamic thresholds**: Automatically adjusts premium thresholds per ticker to capture 5-10 top trades
 - **Sweep detection**: Identifies rapid multi-leg orders that indicate aggressive positioning
 - **Sector aggregation**: Breaks down sentiment by GICS sector
@@ -24,11 +25,12 @@ This collector scans the entire S&P 500 for significant options activity, identi
 
 ### `options_whale_summary.json`
 Aggregate summary data including:
-- Overall market sentiment (bullish/bearish)
+- Overall market sentiment (bullish/bearish/neutral)
 - Sector-by-sector breakdown with detailed metrics
 - DTE (days to expiration) distribution
 - Sweeps summary
 - Tier breakdown (notable → headline whale)
+- Big whale sentiment: trades with premium >= $250K
 
 ### `options_whale_trades.json`
 Per-ticker whale trades with:
@@ -42,7 +44,9 @@ All settings are in `config.yml`:
 
 | Setting | Default | Description |
 |---------|---------|-------------|
-| `lookback_trading_days` | 5 | Number of NYSE trading days to look back |
+| `lookback_trading_days` | 5 | Number of completed NYSE sessions to look back |
+| `contracts_base_url` | paper-api | Trading API host for the contract list |
+| `max_workers` | 6 | Tickers scanned in parallel |
 | `minimum_threshold` | $100,000 | Minimum premium to qualify as whale trade |
 | `target_max` | 10 | Target max trades per ticker before stepping up threshold |
 | `hard_max` | 20 | Absolute max trades to keep per ticker |
@@ -56,7 +60,7 @@ The collector steps through these thresholds until a ticker has ≤10 qualifying
 $100K → $250K → $500K → $1M → $2M → $5M → $10M → $25M → $50M → $100M → $250M → $500M → $1B
 ```
 
-Mega-cap tickers (SPY, QQQ, AAPL, MSFT, etc.) have 2x multiplier applied.
+Every ticker uses these thresholds unadjusted: the ticker-size multipliers in `config.yml` are off because `ticker_size.classifications` is commented out.
 
 ## Environment Variables
 
@@ -95,25 +99,29 @@ python fetch_options_whales.py --output-dir /path/to/output
 
 | Tier | Premium Range | Emoji | Description |
 |------|---------------|-------|-------------|
-| Notable | $10K - $50K | 📊 | Worth watching |
-| Unusual | $50K - $100K | 👀 | Notable activity |
-| Whale | $100K - $250K | 💰 | Significant trade |
-| Strong Whale | $250K - $1M | 🐋 | Large conviction bet |
-| Headline | $1M+ | 🔥 | Major institutional activity |
+| Notable | $100K - $250K | 📊 | Worth watching |
+| Unusual | $250K - $500K | 👀 | Notable activity |
+| Whale | $500K - $1M | 💰 | Significant trade |
+| Strong Whale | $1M - $2M | 🐋 | Large conviction bet |
+| Headline Whale | $2M+ | 🔥 | Major institutional activity |
 
-*Thresholds are adjusted by ticker size (mega caps require higher premiums).*
+A trade's tier is the highest of the first five threshold tiers its premium reaches (`classify_trade_tier` in `utils.py`). `interpretation.tier_descriptions` in `config.yml` carries the same ranges into the published `_README`.
 
 ### Moneyness
 
-- **OTM (Out of the Money)**: >2% away from stock price - the primary focus
-- **ATM (At the Money)**: Within ±2% of stock price - used for sweep detection
+- **OTM (Out of the Money)**: more than `atm_threshold_pct` (1%) out of the money - the primary focus
+- **ATM (At the Money)**: within ±1% of the stock price - not published
 - **ITM (In the Money)**: Excluded (often hedges/stock replacement)
 
 ### Sentiment
 
-- **BULLISH 🟢**: Call buying - betting stock goes UP
-- **BEARISH 🔴**: Put buying - betting stock goes DOWN
-- **Call/Put Ratio**: >1 = bullish bias, <1 = bearish bias
+Each trade is BULLISH (call) or BEARISH (put). Aggregate sentiment (overall, big whale, sector, per-ticker and sweeps) uses one rule on `call_put_ratio` = call premium / put premium (`sentiment_direction` in `utils.py`):
+
+- **BULLISH 🟢**: ratio > 1.25
+- **BEARISH 🔴**: ratio < 0.8
+- **NEUTRAL**: ratio from 0.8 to 1.25 inclusive
+
+With no put premium the ratio is null: any call premium is BULLISH, and no premium at all is NEUTRAL. Sweep summaries count only BULLISH and BEARISH sweeps; a NEUTRAL sweep counts in `total_count` alone.
 
 ## Sweep Detection
 
@@ -127,11 +135,13 @@ Sweep trades are:
 
 Alpaca's free tier allows 200 requests/minute. The collector:
 - Limits to 180 req/min (with buffer)
-- Adds 0.35s delay between ticker scans
+- Adds 0.35s delay between requests
+- Scans `max_workers` (6) tickers in parallel through one shared, thread-safe rate limiter: trade pages are large, so a single worker waits on latency well below the cap
 - Automatically waits and retries on 429 errors
-- Batches options trades requests (100 symbols max)
+- Uses each endpoint's maximum page size (snapshots 1000, trades 10000, contracts 10000) and batches trades requests (100 symbols max)
+- Skips contracts with no sign of trading since the window opened (snapshot latest trade and contract `close_price_date` both older)
 
-Full S&P 500 scan typically takes 15-20 minutes.
+Per ticker it makes 1 stock-price call, 2+ contracts calls (active and inactive), 1+ snapshot pages and one or more trades pages per 100 contracts. `metadata.api_requests` records the run's total; `metadata.contracts_endpoint_failures` counts tickers whose contract list failed, which fall back to snapshot symbols (active contracts only).
 
 ## Troubleshooting
 

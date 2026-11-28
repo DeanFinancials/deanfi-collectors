@@ -16,7 +16,7 @@ Toolchain and engineering rules beyond the invariants in `AGENTS.md`.
 | Yahoo Finance via yfinance | none | Unofficial; rate-limits runners with HTTP 429. Batch downloads, use `CachedDataFetcher` and the guards in `docs/architecture.md`. |
 | Finnhub | `FINNHUB_API_KEY` | Free tier is 60 calls/minute. |
 | FRED | `FRED_API_KEY` | Free tier is 120 calls/minute. |
-| Alpaca Market Data | `ALPACA_API_KEY`, `ALPACA_API_SECRET` | Use `https://data.alpaca.markets`, not the trading API host. Collectors cap requests below the 200/minute free limit. |
+| Alpaca Market Data | `ALPACA_API_KEY`, `ALPACA_API_SECRET` | Use `https://data.alpaca.markets` for market data. The one trading-API call is `optionswhales/`'s contract list (`/v2/options/contracts`, host `collection.contracts_base_url`, paper-api by default). Collectors cap requests below the 200/minute free limit. |
 | SEC EDGAR | none | Requires a descriptive User-Agent (`spgrowth/config.yml`). |
 
 ## Collector rules

@@ -6,13 +6,18 @@
 # Data Collection Settings
 # ------------------------
 collection:
-  # Number of trading days to look back (excludes weekends/holidays)
+  # Number of completed NYSE sessions to look back (a session counts once it
+  # has closed; the window runs from the first session's open to the last close)
   lookback_trading_days: 5
+
+  # Trading API host for /v2/options/contracts (the contract list, including
+  # contracts that expired inside the lookback). Paper keys only work on paper-api.
+  contracts_base_url: "https://paper-api.alpaca.markets"
   
   # Moneyness filter: Only collect OTM trades for main analysis
   # ATM trades are fetched for sweep detection but not included in primary output
   moneyness_filter: 
-    - OTM  # Out of the money (>1% from stock price)
+    - OTM  # Out of the money (more than atm_threshold_pct from stock price)
   
   # ATM threshold: +/- 1% from stock price
   atm_threshold_pct: 1.0
@@ -51,8 +56,8 @@ thresholds:
 
 # Ticker Size Multipliers
 # -----------------------
-# Larger, more liquid tickers require higher thresholds to be considered "whale"
-# These multipliers are applied to the threshold tiers
+# Multipliers for threshold tiers by ticker size. Off: with `classifications`
+# commented out every ticker is 'mid' (1.0x), so tiers apply unadjusted.
 ticker_size:
   multipliers:
     mega: 2.0    # SPY, QQQ, AAPL, MSFT, etc. - very liquid
@@ -103,9 +108,13 @@ rate_limiting:
   # a few slow Alpaca responses do not consume the entire collector budget.
   request_timeout_seconds: 15
   
-  # Delay between ticker API calls (in seconds)
+  # Minimum delay between API requests across all workers (in seconds)
   # 0.35s = ~171 requests/min max, leaving headroom
   delay_between_tickers: 0.35
+
+  # Tickers scanned in parallel. Trade paging is latency-bound (large pages),
+  # so workers overlap waits; the shared rate limiter still caps requests/min.
+  max_workers: 6
   
   # Batch size for options trades API (API limit is 100)
   options_batch_size: 100
@@ -174,12 +183,13 @@ sectors:
 interpretation:
   premium_calculation: "Premium = Option Price × 100 × Contracts"
   
+  # Must match classify_trade_tier in utils.py (tiers above, no multiplier)
   tier_descriptions:
-    headline: "$1M+ (adjusted) - Major institutional activity"
-    strong_whale: "$250K-$1M - Large conviction bet"
-    whale: "$100K-$250K - Significant trade"
-    unusual: "$50K-$100K - Notable activity"
-    notable: "$10K-$50K - Worth watching"
+    headline: "$2M+ - Major institutional activity"
+    strong_whale: "$1M-$2M - Large conviction bet"
+    whale: "$500K-$1M - Significant trade"
+    unusual: "$250K-$500K - Notable activity"
+    notable: "$100K-$250K - Worth watching"
   
   moneyness_descriptions:
     OTM: "Out of the money - Higher leverage, lottery ticket style bets"

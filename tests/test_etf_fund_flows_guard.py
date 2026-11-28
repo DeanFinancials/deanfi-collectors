@@ -45,6 +45,7 @@ METADATA_KEYS = {
 AGG_GROUP_KEYS = {
     "aum", "flow_nav", "flow_close", "tickers",
     "tickers_with_aum", "tickers_with_flow_nav", "tickers_with_flow_close",
+    "tickers_with_stale_aum",
 }
 
 
@@ -189,3 +190,61 @@ def test_is_usable_point():
     assert fff.is_usable_point({"aum": 1.0, "flow_nav": None, "warnings": ["missing_prior_day"]})
     assert not fff.is_usable_point({"aum": None, "nav": 10.0, "close": 10.0})
     assert not fff.is_usable_point({"aum": float("nan")})
+
+
+def _session_groups(out: Path, prefix: str = "etf_fund_flows_agg_asset_class") -> dict:
+    agg = json.loads((out / f"{prefix}_2026-11.json").read_text())
+    (day,) = [d for d in agg["data"]["daily"] if d["date"] == SESSION]
+    return day["groups"]
+
+
+def test_unchanged_aum_nulls_flows_and_aggregate(monkeypatch, tmp_path):
+    """yfinance serving the prior AUM again makes Flow = -AUM * return: a market move, not a flow."""
+    out = tmp_path / "output"
+    _seed_prior_day(out)
+    stale = {t: (100.0, 10.5, "2026-11-18T21:00:00Z") for t in TICKERS}  # prior AUM was 100.0
+
+    assert _run(monkeypatch, tmp_path, stale, GOOD_CLOSES) == 0
+
+    doc = _assert_output_contract(out)
+    for node in doc["data"].values():
+        point = node["daily"][-1]
+        assert point["flow_nav"] is None and point["flow_close"] is None
+        assert "stale_aum" in point["warnings"]
+        assert point["aum"] == 100.0  # still published: it is the next run's prior
+    (group,) = _session_groups(out).values()
+    assert group["flow_nav"] is None and group["flow_close"] is None
+    assert group["tickers_with_flow_nav"] == 0
+    assert group["tickers_with_stale_aum"] == 3
+
+
+def test_aggregate_sums_only_fresh_flows(monkeypatch, tmp_path):
+    out = tmp_path / "output"
+    _seed_prior_day(out)
+    aum_nav = {t: (100.0, 10.5, "2026-11-18T21:00:00Z") for t in TICKERS}
+    aum_nav["SPY"] = GOOD["SPY"]  # only SPY has a fresh AUM
+
+    assert _run(monkeypatch, tmp_path, aum_nav, GOOD_CLOSES) == 0
+
+    (group,) = _session_groups(out).values()
+    assert group["flow_nav"] == pytest.approx(110.0 - 100.0 * 1.05)
+    assert group["tickers_with_flow_nav"] == 1
+    assert group["tickers_with_stale_aum"] == 2
+    assert group["aum"] == pytest.approx(310.0)
+
+
+def test_staleness_warnings():
+    prior = {"aum": 100.0, "nav": 10.0, "aum_nav_updated_at": "2026-11-17T21:00:00Z", "warnings": []}
+    fresh = "2026-11-18T21:00:00Z"
+    assert fff.staleness_warnings(110.0, 10.5, fresh, prior) == []
+    assert fff.staleness_warnings(100.0, 10.5, fresh, prior) == ["stale_aum"]
+    # Timestamp not newer than the prior point: the reading has not refreshed.
+    assert fff.staleness_warnings(110.0, 10.5, "2026-11-17T21:00:00Z", prior) == ["stale_aum"]
+    assert fff.staleness_warnings(110.0, 10.0, fresh, prior) == ["stale_nav"]
+    assert fff.staleness_warnings(110.0, 10.5, fresh, None) == []
+    # The first fresh AUM after a stale run spans several sessions: null it too,
+    # but without stale_aum, so the session after it measures a flow again.
+    after_stale = {**prior, "warnings": ["stale_aum", "stale_nav"]}
+    assert fff.staleness_warnings(110.0, 10.5, fresh, after_stale) == ["prior_aum_stale", "prior_nav_stale"]
+    recovered = {**prior, "warnings": ["prior_aum_stale", "prior_nav_stale"]}
+    assert fff.staleness_warnings(110.0, 10.5, fresh, recovered) == []

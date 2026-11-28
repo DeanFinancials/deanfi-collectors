@@ -129,10 +129,13 @@ def build_volume_metrics_series(data: pd.DataFrame, *, sessions: int) -> list[di
         daily_change = close_today - close_prev
         advancing_mask = daily_change > 0
         declining_mask = daily_change < 0
+        # Tickers without a valid change are neither up nor down, so they stay
+        # out of the denominator and are listed instead.
+        valid_change = daily_change.notna()
 
         advancing_volume = float(vol_today[advancing_mask].sum(skipna=True))
         declining_volume = float(vol_today[declining_mask].sum(skipna=True))
-        total_volume = float(vol_today.sum(skipna=True))
+        total_volume = float(vol_today[valid_change].sum(skipna=True))
 
         date = close_prices.index[i]
         date_str = date.strftime("%Y-%m-%d") if hasattr(date, "strftime") else str(date)
@@ -145,6 +148,7 @@ def build_volume_metrics_series(data: pd.DataFrame, *, sessions: int) -> list[di
                 "total_volume": int(total_volume),
                 "volume_ratio": round(advancing_volume / declining_volume, 3) if declining_volume > 0 else None,
                 "advancing_volume_pct": round((advancing_volume / total_volume) * 100, 2) if total_volume > 0 else 0,
+                "excluded_tickers": sorted(str(t) for t in daily_change.index[~valid_change]),
             }
         )
 
@@ -174,9 +178,10 @@ def main() -> None:
             "date": "Trading date (YYYY-MM-DD)",
             "advancing_volume": "Sum of volumes for stocks up vs prior close",
             "declining_volume": "Sum of volumes for stocks down vs prior close",
-            "total_volume": "Sum of volumes for all stocks in universe",
+            "total_volume": "Sum of volumes for stocks with a valid change vs prior close",
             "volume_ratio": "advancing_volume / declining_volume",
             "advancing_volume_pct": "advancing_volume / total_volume * 100",
+            "excluded_tickers": "Tickers with no valid change vs prior close (missing current or prior close), left out of every volume sum",
         },
         "data": series,
     }

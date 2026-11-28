@@ -24,11 +24,14 @@ import sys
 import json
 import argparse
 import time
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Optional, List, Dict, Any, Tuple
 from collections import defaultdict
+from concurrent.futures import ThreadPoolExecutor, as_completed
+import threading
 
+import pandas as pd
 import requests
 import yaml
 
@@ -39,10 +42,9 @@ from shared.spx_universe import get_spx_tickers
 from shared.sector_mapping import get_sector
 from shared.ticker_metadata import get_industry, get_sub_industry
 from shared.ticker_utils import dedupe_company_tickers
+from shared.market_sessions import last_completed_sessions
 
 from utils import (
-    get_lookback_start_date,
-    get_trading_day_count,
     parse_option_symbol,
     calculate_days_to_expiration,
     calculate_moneyness,
@@ -55,6 +57,8 @@ from utils import (
     RateLimiter,
     calculate_sentiment,
     calculate_sector_sentiment,
+    BULLISH_CALL_PUT_RATIO,
+    BEARISH_CALL_PUT_RATIO,
     aggregate_by_dte_bucket,
     format_currency,
     safe_round,
@@ -78,10 +82,24 @@ def load_config() -> Dict:
 # ALPACA API CLIENT
 # =============================================================================
 
+def _rfc3339(moment: datetime) -> str:
+    """Format a datetime as RFC-3339 UTC (naive values are taken as UTC)."""
+    if moment.tzinfo is not None:
+        moment = moment.astimezone(timezone.utc)
+    return moment.strftime('%Y-%m-%dT%H:%M:%SZ')
+
+
 class AlpacaOptionsClient:
     """Client for Alpaca Markets Options API."""
     
     BASE_URL = "https://data.alpaca.markets"
+    # The contracts endpoint lives on the trading API host; paper keys only work on paper-api.
+    TRADING_BASE_URL = "https://paper-api.alpaca.markets"
+    # Documented maximum page sizes (docs.alpaca.markets): option chain snapshots 1000,
+    # option trades 10000, option contracts 10000.
+    CHAIN_PAGE_LIMIT = 1000
+    TRADES_PAGE_LIMIT = 10000
+    CONTRACTS_PAGE_LIMIT = 10000
     
     def __init__(
         self,
@@ -91,6 +109,7 @@ class AlpacaOptionsClient:
         request_timeout_seconds: int = 15,
         retry_attempts: int = 3,
         retry_wait_seconds: int = 5,
+        trading_base_url: Optional[str] = None,
     ):
         """
         Initialize Alpaca client.
@@ -102,6 +121,7 @@ class AlpacaOptionsClient:
             request_timeout_seconds: HTTP request timeout in seconds
             retry_attempts: Number of retry attempts for 429 responses
             retry_wait_seconds: Delay between 429 retry attempts
+            trading_base_url: Host for /v2/options/contracts
         """
         self.api_key = api_key
         self.api_secret = api_secret
@@ -109,26 +129,32 @@ class AlpacaOptionsClient:
         self.request_timeout_seconds = request_timeout_seconds
         self.retry_attempts = retry_attempts
         self.retry_wait_seconds = retry_wait_seconds
+        self.trading_base_url = trading_base_url or self.TRADING_BASE_URL
+        self.request_count = 0
+        self._count_lock = threading.Lock()
         self.headers = {
             'APCA-API-KEY-ID': api_key,
             'APCA-API-SECRET-KEY': api_secret
         }
     
-    def _request(self, endpoint: str, params: Dict = None) -> Optional[Dict]:
+    def _request(self, endpoint: str, params: Dict = None, base_url: Optional[str] = None) -> Optional[Dict]:
         """
         Make a rate-limited API request.
         
         Args:
             endpoint: API endpoint path
             params: Query parameters
+            base_url: Host to call; the market data host by default
             
         Returns:
             Response JSON or None on error
         """
-        url = f"{self.BASE_URL}{endpoint}"
+        url = f"{base_url or self.BASE_URL}{endpoint}"
         
         for attempt in range(self.retry_attempts + 1):
             self.rate_limiter.wait_if_needed()
+            with self._count_lock:
+                self.request_count += 1
 
             try:
                 response = requests.get(
@@ -159,56 +185,111 @@ class AlpacaOptionsClient:
                 return None
 
         return None
-    
-    def get_option_chain(self, underlying: str, limit: int = 500) -> Dict:
+
+    def _paged(self, endpoint: str, params: Dict, base_url: Optional[str] = None):
         """
-        Fetch option chain for an underlying stock.
+        Yield each page of a paginated endpoint until next_page_token is null.
+
+        Yields None (and stops) when a page request fails, so callers can tell
+        a complete result from a partial one.
+        """
+        params = dict(params)
+        seen_tokens = set()
+        while True:
+            page = self._request(endpoint, params, base_url=base_url)
+            if page is None:
+                yield None
+                return
+            yield page
+            token = page.get('next_page_token')
+            if not token or token in seen_tokens:
+                return
+            seen_tokens.add(token)
+            params['page_token'] = token
+    
+    def get_option_chain(self, underlying: str) -> Dict:
+        """
+        Fetch every page of the option chain snapshots for an underlying.
+        
+        Snapshots cover active contracts only; they supply the latest quote
+        (used for the open-interest estimate) and latest trade.
         
         Args:
             underlying: Stock ticker symbol
-            limit: Maximum contracts to return
             
         Returns:
-            Dictionary of option snapshots
+            Dictionary of option snapshots keyed by contract symbol
         """
         endpoint = f"/v1beta1/options/snapshots/{underlying}"
-        params = {'feed': 'indicative', 'limit': limit}
-        
-        response = self._request(endpoint, params)
-        return response.get('snapshots', {}) if response else {}
-    
-    def get_option_trades(self, symbols: List[str], start_date: datetime, 
-                         end_date: datetime = None) -> Dict:
+        params = {'feed': 'indicative', 'limit': self.CHAIN_PAGE_LIMIT}
+        snapshots: Dict = {}
+        for page in self._paged(endpoint, params):
+            if page is None:
+                break
+            snapshots.update(page.get('snapshots') or {})
+        return snapshots
+
+    def get_option_contracts(self, underlying: str, expiration_gte: date,
+                             expiration_lte: date) -> Optional[List[Dict]]:
         """
-        Fetch historical trades for option contracts.
+        Fetch active and inactive (expired) contracts for an underlying.
         
         Args:
-            symbols: List of option contract symbols
-            start_date: Start of time range
-            end_date: End of time range (default: now)
+            underlying: Stock ticker symbol
+            expiration_gte: Earliest expiration date to include
+            expiration_lte: Latest expiration date to include (the API
+                defaults this to the next weekend, so it is always passed)
+            
+        Returns:
+            List of contract objects, or None when any page request failed
+        """
+        contracts: List[Dict] = []
+        for status in ('active', 'inactive'):
+            params = {
+                'underlying_symbols': underlying,
+                'status': status,
+                'expiration_date_gte': expiration_gte.isoformat(),
+                'expiration_date_lte': expiration_lte.isoformat(),
+                'limit': self.CONTRACTS_PAGE_LIMIT,
+            }
+            for page in self._paged("/v2/options/contracts", params, base_url=self.trading_base_url):
+                if page is None:
+                    return None
+                contracts.extend(page.get('option_contracts') or [])
+        return contracts
+    
+    def get_option_trades(self, symbols: List[str], start: datetime, end: datetime) -> Dict:
+        """
+        Fetch every trade for up to 100 option contracts in [start, end].
+        
+        Args:
+            symbols: Option contract symbols (the API takes at most 100)
+            start: Start of time range (UTC)
+            end: End of time range (UTC, inclusive)
             
         Returns:
             Dictionary mapping symbol to list of trades
         """
         if not symbols:
             return {}
+        if len(symbols) > 100:
+            raise ValueError("the option trades endpoint takes at most 100 symbols")
         
-        # API limit is 100 symbols per request
-        symbols = symbols[:100]
-        
-        endpoint = "/v1beta1/options/trades"
         params = {
             'symbols': ','.join(symbols),
-            'start': start_date.strftime('%Y-%m-%dT%H:%M:%SZ'),
-            'limit': 10000,
-            'sort': 'desc'
+            'start': _rfc3339(start),
+            'end': _rfc3339(end),
+            'limit': self.TRADES_PAGE_LIMIT,
         }
-        
-        if end_date:
-            params['end'] = end_date.strftime('%Y-%m-%dT%H:%M:%SZ')
-        
-        response = self._request(endpoint, params)
-        return response.get('trades', {}) if response else {}
+        # The limit counts trades across all symbols, so one symbol's trades
+        # can span pages; append rather than overwrite.
+        trades: Dict[str, List[Dict]] = defaultdict(list)
+        for page in self._paged("/v1beta1/options/trades", params):
+            if page is None:
+                break
+            for symbol, symbol_trades in (page.get('trades') or {}).items():
+                trades[symbol].extend(symbol_trades)
+        return dict(trades)
     
     def get_stock_price(self, symbol: str) -> float:
         """
@@ -232,22 +313,81 @@ class AlpacaOptionsClient:
 # TRADE PROCESSING
 # =============================================================================
 
-def process_trades_for_ticker(client: AlpacaOptionsClient, ticker: str, 
-                              start_date: datetime, config: Dict) -> Tuple[List[Dict], List[Dict]]:
+# Listed equity options expire at most about three years out (LEAPS).
+CONTRACT_EXPIRATION_HORIZON_DAYS = 3 * 366
+
+
+def _traded_in_window(contract: Dict, snapshot: Optional[Dict], window_start: datetime) -> bool:
+    """
+    Whether a contract may have trades in the window.
+
+    Skips a contract only when every signal says its last trade came before
+    the window: the snapshot's latest trade time (active contracts) and the
+    contract's close_price_date. A missing signal is no evidence of trading.
+    """
+    latest_trade = ((snapshot or {}).get('latestTrade') or {}).get('t')
+    if latest_trade:
+        try:
+            if pd.Timestamp(latest_trade) >= pd.Timestamp(window_start):
+                return True
+        except (ValueError, TypeError):
+            return True  # unparseable: query rather than risk dropping trades
+    close_date = contract.get('close_price_date') or ''
+    return bool(close_date) and close_date >= window_start.astimezone(timezone.utc).date().isoformat()
+
+
+def select_contracts_to_query(contracts: Optional[List[Dict]], chain: Dict,
+                              window_start: datetime, last_session: date) -> List[str]:
+    """
+    Choose the contract symbols whose trades to fetch for the window.
+
+    Contracts come from /v2/options/contracts (active, plus inactive ones
+    that expired by the last session), so contracts that expired inside the
+    lookback are included; snapshots list active contracts only. When the
+    contracts call failed (None), the snapshot symbols are used instead.
+    Contracts with no sign of trading since the window opened are skipped.
+    """
+    if contracts is None:
+        return sorted(
+            symbol for symbol, snap in chain.items()
+            if _traded_in_window({}, snap, window_start)
+        )
+
+    selected = set()
+    last_session_str = last_session.isoformat()
+    for contract in contracts:
+        symbol = contract.get('symbol')
+        if not symbol:
+            continue
+        if contract.get('status') != 'active' and (contract.get('expiration_date') or '') > last_session_str:
+            continue  # inactive but not expired: adjusted or delisted, not a lookback expiry
+        if _traded_in_window(contract, chain.get(symbol), window_start):
+            selected.add(symbol)
+    for symbol, snap in chain.items():
+        if symbol not in selected and _traded_in_window({}, snap, window_start):
+            selected.add(symbol)
+    return sorted(selected)
+
+
+def process_trades_for_ticker(client: AlpacaOptionsClient, ticker: str,
+                              window_start: datetime, window_end: datetime,
+                              config: Dict) -> Tuple[List[Dict], List[Dict], bool]:
     """
     Process all option trades for a single ticker.
     
-    Fetches option chain, then trades for each contract, filters by moneyness,
-    calculates premium, and applies dynamic thresholds.
+    Lists the ticker's contracts (including ones that expired inside the
+    window), fetches every trade in [window_start, window_end], filters by
+    moneyness and calculates premium.
     
     Args:
         client: AlpacaOptionsClient instance
         ticker: Stock ticker symbol
-        start_date: Start of lookback period
+        window_start: Open of the first lookback session (UTC)
+        window_end: Close of the last lookback session (UTC)
         config: Configuration dictionary
         
     Returns:
-        Tuple of (otm_trades, atm_trades) for sweep detection
+        Tuple of (otm_trades, atm_trades, contracts_endpoint_ok)
     """
     otm_trades = []
     atm_trades = []
@@ -255,20 +395,23 @@ def process_trades_for_ticker(client: AlpacaOptionsClient, ticker: str,
     # Get configuration values
     atm_threshold = config['collection']['atm_threshold_pct']
     
-    # Get option chain
-    chain = client.get_option_chain(ticker, limit=500)
-    if not chain:
-        return [], []
-    
     # Get current stock price
     stock_price = client.get_stock_price(ticker)
     if stock_price <= 0:
         print(f"Could not get stock price for {ticker}")
-        return [], []
+        return [], [], True
     
-    contracts = list(chain.keys())
+    first_session = window_start.astimezone(timezone.utc).date()
+    last_session = window_end.astimezone(timezone.utc).date()
+    contract_list = client.get_option_contracts(
+        ticker,
+        expiration_gte=first_session,
+        expiration_lte=first_session + timedelta(days=CONTRACT_EXPIRATION_HORIZON_DAYS),
+    )
+    chain = client.get_option_chain(ticker)
+    contracts = select_contracts_to_query(contract_list, chain, window_start, last_session)
     if not contracts:
-        return [], []
+        return [], [], contract_list is not None
     
     # Extract open interest from chain for vol/OI calculations
     chain_oi = {}
@@ -280,11 +423,11 @@ def process_trades_for_ticker(client: AlpacaOptionsClient, ticker: str,
     
     # Fetch trades in batches
     all_contract_trades = {}
-    batch_size = config['rate_limiting']['options_batch_size']
+    batch_size = min(config['rate_limiting']['options_batch_size'], 100)
     
     for i in range(0, len(contracts), batch_size):
         batch = contracts[i:i+batch_size]
-        trades = client.get_option_trades(batch, start_date)
+        trades = client.get_option_trades(batch, window_start, window_end)
         all_contract_trades.update(trades)
     
     # Process each trade
@@ -306,8 +449,8 @@ def process_trades_for_ticker(client: AlpacaOptionsClient, ticker: str,
             premium = size * price * 100  # Options are 100 shares
             notional = size * parsed['strike'] * 100
             
-            # Calculate DTE
-            dte = calculate_days_to_expiration(parsed['expiration'])
+            # Calculate DTE from the trade's date
+            dte = calculate_days_to_expiration(parsed['expiration'], timestamp)
             
             # Calculate moneyness
             itm_status, moneyness_pct = calculate_moneyness(
@@ -356,7 +499,7 @@ def process_trades_for_ticker(client: AlpacaOptionsClient, ticker: str,
                 atm_trades.append(trade_record)
             # Skip ITM trades
     
-    return otm_trades, atm_trades
+    return otm_trades, atm_trades, contract_list is not None
 
 
 def apply_dynamic_threshold(trades: List[Dict], ticker: str, config: Dict) -> Tuple[int, List[Dict]]:
@@ -406,14 +549,16 @@ def generate_readme_section(config: Dict) -> Dict:
     """Generate the _README section for JSON outputs."""
     return {
         "title": "S&P 500 Options Whale Trades",
-        "description": "Large OTM options trades detected over 5 trading days for S&P 500 constituents",
+        "description": f"Large OTM options trades detected over the last {config['collection']['lookback_trading_days']} completed trading sessions for S&P 500 constituents",
         "purpose": "Identify institutional-sized options bets for sentiment analysis and trade ideas",
         "data_source": "Alpaca Markets Options API",
         "methodology": {
             "lookback_days": config['collection']['lookback_trading_days'],
-            "lookback_type": "Trading days (excludes weekends and NYSE holidays)",
-            "moneyness_filter": "OTM only (>2% out of the money)",
+            "lookback_type": "Last completed NYSE sessions (a session counts once it has closed), from the first session's open to the last session's close",
+            "contract_universe": "All contracts listed for the ticker, including contracts that expired inside the lookback",
+            "moneyness_filter": f"OTM only (more than {config['collection']['atm_threshold_pct']:g}% out of the money)",
             "threshold_approach": "Dynamic - starts at $100K minimum, steps up until <= 10 trades per ticker",
+            "big_whale_definition": "Premium >= $250K",
             "threshold_tiers": [format_currency(t) for t in config['thresholds']['tiers'][:6]],
             "max_trades_per_ticker": config['thresholds']['hard_max']
         },
@@ -421,7 +566,7 @@ def generate_readme_section(config: Dict) -> Dict:
             "contract": "OCC option symbol (e.g., MS260116C00180000)",
             "premium": "Total premium paid = price × 100 × contracts",
             "notional": "Notional value controlled = strike × 100 × contracts",
-            "dte": "Days to expiration from collection date",
+            "dte": "Calendar days from the trade date (New York) to expiration",
             "moneyness_pct": "How far OTM the option is (negative = OTM)",
             "vol_oi_pct": "Trade size as percentage of estimated open interest",
             "is_sweep": "True if trade is part of a detected sweep order",
@@ -429,9 +574,11 @@ def generate_readme_section(config: Dict) -> Dict:
             "effective_threshold": "The dynamic threshold applied to this ticker"
         },
         "sentiment_interpretation": {
-            "BULLISH": "Call buying - betting stock price will increase",
-            "BEARISH": "Put buying - betting stock price will decrease",
-            "call_put_ratio": "Ratio > 1 = bullish bias, < 1 = bearish bias"
+            "BULLISH": f"call_put_ratio > {BULLISH_CALL_PUT_RATIO:g} (call premium outweighs put premium), or call premium with no put premium",
+            "BEARISH": f"call_put_ratio < {BEARISH_CALL_PUT_RATIO:g} (put premium outweighs call premium)",
+            "NEUTRAL": f"call_put_ratio from {BEARISH_CALL_PUT_RATIO:g} to {BULLISH_CALL_PUT_RATIO:g} inclusive, or no premium",
+            "call_put_ratio": "Call premium / put premium; null when there is no put premium",
+            "scope": "Same rule for overall, big whale, sector, per-ticker and sweep sentiment; individual trades are BULLISH (calls) or BEARISH (puts)"
         },
         "tier_descriptions": config['interpretation']['tier_descriptions'],
         "dte_bucket_descriptions": config['interpretation']['dte_buckets'],
@@ -766,7 +913,8 @@ def build_trades_json(all_trades: Dict[str, List[Dict]],
 # =============================================================================
 
 def collect_options_whales(tickers: List[str], config: Dict, 
-                          api_key: str, api_secret: str) -> Tuple[Dict, Dict]:
+                          api_key: str, api_secret: str,
+                          now_utc: Optional[datetime] = None) -> Tuple[Dict, Dict]:
     """
     Main collection function - fetches and processes whale trades.
     
@@ -775,6 +923,7 @@ def collect_options_whales(tickers: List[str], config: Dict,
         config: Configuration dictionary
         api_key: Alpaca API Key
         api_secret: Alpaca API Secret
+        now_utc: Current time (for tests); defaults to now
         
     Returns:
         Tuple of (summary_json, trades_json)
@@ -793,19 +942,22 @@ def collect_options_whales(tickers: List[str], config: Dict,
         request_timeout_seconds=config['rate_limiting'].get('request_timeout_seconds', 15),
         retry_attempts=config['rate_limiting'].get('retry_attempts', 3),
         retry_wait_seconds=config['rate_limiting'].get('retry_wait_seconds', 5),
+        trading_base_url=config['collection'].get('contracts_base_url'),
     )
     
-    # Calculate lookback period
+    # Lookback = the last N completed NYSE sessions, first open to last close
     trading_days = config['collection']['lookback_trading_days']
-    start_date = get_lookback_start_date(trading_days)
-    end_date = datetime.now()
+    sessions = last_completed_sessions(trading_days, now_utc)
+    window_start = sessions[0].open_utc
+    window_end = sessions[-1].close_utc
     
     print(f"\n{'='*60}")
     print(f"OPTIONS WHALE COLLECTOR")
     print(f"{'='*60}")
     print(f"Tickers to scan: {len(tickers)}")
     print(f"Lookback: {trading_days} trading days")
-    print(f"Date range: {start_date.strftime('%Y-%m-%d')} to {end_date.strftime('%Y-%m-%d')}")
+    print(f"Sessions: {sessions[0].date} to {sessions[-1].date} "
+          f"({_rfc3339(window_start)} to {_rfc3339(window_end)})")
     print(f"Rate limit: {config['rate_limiting']['max_requests_per_minute']} req/min")
     print(f"{'='*60}\n")
     
@@ -816,65 +968,60 @@ def collect_options_whales(tickers: List[str], config: Dict,
     tickers_with_whales = 0
     total_whale_trades = 0
     skipped_tickers = 0
+    contracts_endpoint_failures = 0
     
     collection_started_at = time.time()
 
-    for i, ticker in enumerate(tickers, 1):
-        # Convert ticker to Alpaca format
-        alpaca_ticker = convert_ticker_for_alpaca(ticker)
-        
-        # Skip problematic tickers
-        if alpaca_ticker is None:
-            print(f"[{i}/{len(tickers)}] Skipping {ticker} (not supported)")
-            skipped_tickers += 1
-            continue
-        
-        # Use original ticker for display, alpaca ticker for API
-        display_ticker = ticker
-        elapsed = time.time() - collection_started_at
-        avg_seconds = elapsed / max(i - 1, 1)
-        remaining = max(len(tickers) - i + 1, 0) * avg_seconds
-        print(
-            f"[{i}/{len(tickers)}] Scanning {display_ticker} "
-            f"(elapsed {elapsed / 60:.1f}m, ETA {remaining / 60:.1f}m)...",
-            end=" ",
-            flush=True
-        )
-        
+    def scan(alpaca_ticker: str):
+        started = time.time()
         try:
-            # Get OTM and ATM trades (use alpaca_ticker for API call)
-            otm_trades, atm_trades = process_trades_for_ticker(
-                client, alpaca_ticker, start_date, config
-            )
-            
-            # Convert ticker back to standard format in trade records
-            for trade in otm_trades:
-                trade['underlying'] = display_ticker
-            
-            if otm_trades:
-                # Apply dynamic threshold
-                threshold, filtered_trades = apply_dynamic_threshold(
-                    otm_trades, display_ticker, config
-                )
-                
-                if filtered_trades:
-                    all_trades[display_ticker] = filtered_trades
-                    ticker_thresholds[display_ticker] = threshold
-                    tickers_with_whales += 1
-                    total_whale_trades += len(filtered_trades)
-                    print(f"found {len(filtered_trades)} trades (threshold: {format_currency(threshold)})")
-                else:
-                    print(f"no trades above threshold")
-            else:
-                print(f"no OTM trades")
-                
-        except Exception as e:
-            error_msg = str(e)
-            # Don't log full error for expected "no options" situations
-            if "invalid underlying" in error_msg.lower() or "not found" in error_msg.lower():
-                print(f"no options available")
-            else:
-                print(f"error: {error_msg[:50]}")
+            otm, _atm, ok = process_trades_for_ticker(client, alpaca_ticker, window_start, window_end, config)
+            return otm, ok, None, time.time() - started
+        except Exception as e:  # one ticker's failure must not stop the scan
+            return [], True, str(e), time.time() - started
+
+    scannable = []
+    for ticker in tickers:
+        alpaca_ticker = convert_ticker_for_alpaca(ticker)
+        if alpaca_ticker is None:
+            print(f"Skipping {ticker} (not supported)")
+            skipped_tickers += 1
+        else:
+            scannable.append((ticker, alpaca_ticker))
+
+    # Tickers run in parallel: paging is latency-bound, and the shared rate
+    # limiter keeps the total under the per-minute cap.
+    max_workers = max(1, int(config['rate_limiting'].get('max_workers', 1)))
+    results = {}
+    with ThreadPoolExecutor(max_workers=max_workers) as pool:
+        futures = {pool.submit(scan, alpaca): ticker for ticker, alpaca in scannable}
+        for done, future in enumerate(as_completed(futures), 1):
+            ticker = futures[future]
+            results[ticker] = future.result()
+            _otm, ok, error, seconds = results[ticker]
+            elapsed = time.time() - collection_started_at
+            note = f"error: {error[:80]}" if error else f"{len(_otm)} OTM trades"
+            if not ok:
+                note += " (contracts list failed; expired contracts skipped)"
+            print(f"[{done}/{len(scannable)}] {ticker}: {note} in {seconds:.0f}s "
+                  f"(elapsed {elapsed / 60:.1f}m, {client.request_count} requests)", flush=True)
+
+    # Apply thresholds in ticker order so output does not depend on completion order.
+    for ticker, _alpaca in scannable:
+        otm_trades, contracts_ok, error, _seconds = results[ticker]
+        if not contracts_ok:
+            contracts_endpoint_failures += 1
+        if error or not otm_trades:
+            continue
+        # Use the original ticker in trade records (the API call used the Alpaca form)
+        for trade in otm_trades:
+            trade['underlying'] = ticker
+        threshold, filtered_trades = apply_dynamic_threshold(otm_trades, ticker, config)
+        if filtered_trades:
+            all_trades[ticker] = filtered_trades
+            ticker_thresholds[ticker] = threshold
+            tickers_with_whales += 1
+            total_whale_trades += len(filtered_trades)
     
     # Detect sweeps from WHALE trades only (trades above threshold)
     print(f"\nDetecting sweeps among whale trades...")
@@ -888,6 +1035,7 @@ def collect_options_whales(tickers: List[str], config: Dict,
         config['sweeps']['min_legs']
     )
     print(f"Found {len(sweeps)} sweeps among {len(whale_trades_flat)} whale trades")
+    print(f"Alpaca API requests: {client.request_count}")
     
     # Update trades with sweep info
     sweep_trade_ids = set()
@@ -908,14 +1056,16 @@ def collect_options_whales(tickers: List[str], config: Dict,
     # Build metadata
     metadata = {
         "generated_at": datetime.utcnow().strftime('%Y-%m-%dT%H:%M:%SZ'),
-        "lookback_start": start_date.strftime('%Y-%m-%d'),
-        "lookback_end": end_date.strftime('%Y-%m-%d'),
+        "lookback_start": sessions[0].date.isoformat(),
+        "lookback_end": sessions[-1].date.isoformat(),
         "trading_days": trading_days,
         "data_source": "Alpaca Markets Options API",
         "tickers_scanned": len(tickers),
         "tickers_with_whales": tickers_with_whales,
         "total_whale_trades": total_whale_trades,
-        "sweeps_detected": len(sweeps)
+        "sweeps_detected": len(sweeps),
+        "contracts_endpoint_failures": contracts_endpoint_failures,
+        "api_requests": client.request_count,
     }
     
     # Build JSON outputs

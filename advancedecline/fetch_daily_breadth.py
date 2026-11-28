@@ -156,9 +156,13 @@ def calculate_daily_breadth(data, config):
     unchanged = int(unchanged_stocks.sum())
     
     # --- Volume Metrics ---
+    # Only tickers with a valid daily change can be advancing or declining, so
+    # only they belong in the denominator; the rest are listed as excluded.
+    valid_change = daily_change.notna()
+    excluded_tickers = sorted(str(t) for t in daily_change.index[~valid_change])
     advancing_volume = int(latest_volume[advancing_stocks].sum())
     declining_volume = int(latest_volume[declining_stocks].sum())
-    total_volume = int(latest_volume.sum())
+    total_volume = int(latest_volume[valid_change].sum())
     
     # --- 52-Week High/Low Analysis ---
     # Calculate 52-week (252 trading days) rolling high/low
@@ -239,6 +243,7 @@ def calculate_daily_breadth(data, config):
             'total_volume': total_volume,
             'volume_ratio': round(advancing_volume / declining_volume, 3) if declining_volume > 0 else None,
             'advancing_volume_pct': round(advancing_volume / total_volume * 100, 2) if total_volume > 0 else 0,
+            'excluded_tickers': excluded_tickers,
             'interpretation': 'Volume ratio > 1 means more volume in advancing stocks (bullish)'
         },
         'new_highs_lows': {
@@ -312,6 +317,9 @@ def main():
             'cumulative_ad_line': 'Cumulative advance-decline line (running total of net advances over time)',
             'advancing_volume': 'Total volume of stocks that advanced',
             'declining_volume': 'Total volume of stocks that declined',
+            'total_volume': 'Total volume of stocks with a valid change vs prior close',
+            'advancing_volume_pct': 'advancing_volume / total_volume * 100',
+            'excluded_tickers': 'Tickers left out of the volume metrics because they have no valid change vs prior close (missing current or prior close)',
             'volume_ratio': 'Ratio of advancing volume to declining volume',
             'stocks_near_52w_high': 'Number of stocks within 1% of their 52-week high',
             'stocks_near_52w_low': 'Number of stocks within 1% of their 52-week low',
