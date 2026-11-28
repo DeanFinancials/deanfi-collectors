@@ -2,8 +2,10 @@ name: Options Whale Trades Collection
 
 on:
   schedule:
-    - cron: '30 16 * * 1-5'    # ~noon ET (11:30am EST / 12:30pm EDT)
-    - cron: '0 2 * * 2-6'     # ~9pm ET (9pm EST / 10pm EDT)
+    # Once a night: the window is the last 5 completed sessions, so a midday run would
+    # repeat the previous night's result. 02:20 UTC starts after the 01:30 stock-whales
+    # run, which shares the Alpaca account's 200 requests/minute limit.
+    - cron: '20 2 * * 2-6'    # ~9:20pm EST / 10:20pm EDT
   workflow_dispatch:
     inputs:
       test_mode:

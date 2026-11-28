@@ -10,7 +10,7 @@ This collector scans the entire S&P 500 for significant options activity, identi
 - **Trade ideas**: Follow large institutional bets
 - **Market intelligence**: Identify unusual options activity before price moves
 
-`options-whales.yml` runs this twice each weekday (see `docs/workflows.md`).
+`options-whales.yml` runs this once each weeknight (see `docs/workflows.md`).
 
 ## Features
 
