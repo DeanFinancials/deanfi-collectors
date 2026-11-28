@@ -59,9 +59,12 @@ def published_collection_time(repo, ref):
     if shown.returncode != 0:
         return None
     try:
-        return datetime.fromisoformat(json.loads(shown.stdout)['metadata']['collection_timestamp'])
+        published = datetime.fromisoformat(json.loads(shown.stdout)['metadata']['collection_timestamp'])
     except (ValueError, KeyError, TypeError):
         return None
+    # Summaries from before this publisher stored naive timestamps; those runs used
+    # datetime.now() on UTC runners, so read them as UTC.
+    return published if published.tzinfo else published.replace(tzinfo=timezone.utc)
 
 
 def validate(outputs):

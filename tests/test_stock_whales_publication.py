@@ -168,6 +168,18 @@ def test_older_collection_never_replaces_newer_published_data(setup):
     assert published['metadata']['collection_timestamp'] == '2026-11-24T21:40:00+00:00'
 
 
+def test_naive_published_timestamp_from_the_old_collector_is_read_as_utc(setup):
+    # The pre-session-store collector wrote naive UTC timestamps; the first publish over
+    # one must compare them, not crash.
+    remote, seed, data, outputs = setup
+    push_change(seed, 'stock-whales/stock_whale_summary.json',
+                {'metadata': {'collection_timestamp': '2026-11-24T10:41:17'}}, 'old collector summary')
+    publisher.git(data, 'pull', '--quiet', 'origin', 'main')
+    assert publisher.publish(data, outputs, publisher.store_tree(data), 'publish') == 'published'
+    published = remote_file(remote, 'stock-whales/stock_whale_summary.json')
+    assert published['metadata']['collection_timestamp'] == '2026-11-24T21:40:00+00:00'
+
+
 def test_store_tree_raises_on_git_errors(setup, tmp_path, monkeypatch):
     _, _, data, _ = setup
     with pytest.raises(subprocess.CalledProcessError):
