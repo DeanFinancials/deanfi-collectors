@@ -20,6 +20,7 @@ GICS Sectors (11 total):
 
 from __future__ import annotations
 
+from shared.spx_universe import get_live_spx_sectors
 from shared.ticker_metadata import get_sector as _get_sector_from_csv
 from shared.ticker_utils import normalize_ticker
 
@@ -231,7 +232,12 @@ def get_sector(ticker: str) -> str:
     if not t:
         return 'Unknown'
 
-    # Prefer CSV enrichment when available for consistency.
+    # The live constituents table is current; the CSV and hardcoded map are snapshots
+    # that miss new constituents and reclassifications.
+    live_sector = get_live_spx_sectors().get(t)
+    if live_sector:
+        return live_sector
+
     csv_sector = _get_sector_from_csv(t)
     if csv_sector:
         return csv_sector

@@ -18,6 +18,7 @@ from io import StringIO
 import json
 import sys
 import csv
+import os
 import re
 
 from shared.ticker_utils import normalize_ticker
@@ -222,6 +223,104 @@ def _fetch_spx_tickers_from_schwab_csv(
     return deduplicate_tickers(sorted(set(tickers)))
 
 
+WIKI_HEADERS = {
+    "User-Agent": (
+        "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
+        "(KHTML, like Gecko) Chrome/122.0 Safari/537.36"
+    )
+}
+
+# Set to skip the live Wikipedia sector and name lookup (tests and offline runs).
+SKIP_LIVE_CONSTITUENTS_ENV = "DEANFI_SKIP_LIVE_CONSTITUENTS"
+
+# GICS sector and company name per normalized ticker from the live constituents table.
+# None until the table has been fetched (or the fetch failed) in this process.
+_live_sectors: Optional[dict] = None
+_live_names: Optional[dict] = None
+
+_TRAILING_PAREN = re.compile(r"^(?P<name>.*?)\s*\((?P<inner>[^()]*)\)\s*$")
+
+
+def clean_security_name(raw: str) -> Optional[str]:
+    """Tidy a Wikipedia 'Security' cell for display.
+
+    Drops share-class and '(The)' notes ("Alphabet Inc. (Class A)" -> "Alphabet Inc.",
+    "Coca-Cola Company (The)" -> "Coca-Cola Company") and moves any other trailing
+    parenthetical to the front ("Lilly (Eli)" -> "Eli Lilly").
+    """
+    name = re.sub(r"\s+", " ", str(raw or "")).strip()
+    match = _TRAILING_PAREN.match(name)
+    if match:
+        base, inner = match.group("name").strip(), match.group("inner").strip()
+        if inner.lower() == "the" or inner.lower().startswith("class "):
+            name = base
+        elif base and inner:
+            name = f"{inner} {base}"
+    return name or None
+
+
+def _fetch_wikipedia_constituents() -> pd.DataFrame:
+    response = requests.get(WIKI_URL, headers=WIKI_HEADERS, timeout=20)
+    response.raise_for_status()
+    for table in pd.read_html(StringIO(response.text)):
+        if 'Symbol' in table.columns and len(table) > 400:
+            return table
+    raise ValueError("Could not find S&P 500 constituents table")
+
+
+def _remember_live_constituents(df: pd.DataFrame) -> None:
+    global _live_sectors, _live_names
+    sectors, names = {}, {}
+    for _, row in df.iterrows():
+        key = normalize_ticker(str(row.get('Symbol', '')))
+        if not key:
+            continue
+        sector = row.get('GICS Sector')
+        if isinstance(sector, str) and sector.strip():
+            sectors[key] = sector.strip()
+        name = clean_security_name(row.get('Security')) if isinstance(row.get('Security'), str) else None
+        if name:
+            names[key] = name
+    _live_sectors, _live_names = sectors, names
+
+
+def _ensure_live_constituents() -> None:
+    global _live_sectors, _live_names
+    if _live_sectors is not None:
+        return
+    _live_sectors, _live_names = {}, {}
+    try:
+        _remember_live_constituents(_fetch_wikipedia_constituents())
+        print(f"✓ Loaded live constituent data for {len(_live_sectors)} tickers", file=sys.stderr)
+    except Exception as e:
+        print(f"✗ Live constituent fetch failed, using static maps: {e}", file=sys.stderr)
+
+
+def get_live_spx_sectors() -> dict:
+    """GICS sector by ticker from the current S&P 500 constituents table.
+
+    The static CSV and hardcoded maps miss new constituents and later reclassifications,
+    so this live table is the first source for sectors. Fetched at most once per process,
+    reusing the table fetch_spx_tickers() already downloaded. Returns {} when the fetch
+    fails or DEANFI_SKIP_LIVE_CONSTITUENTS is set, so callers fall back to the static maps.
+    """
+    if os.getenv(SKIP_LIVE_CONSTITUENTS_ENV):
+        return {}
+    _ensure_live_constituents()
+    return _live_sectors or {}
+
+
+def get_live_spx_names() -> dict:
+    """Company name by ticker from the current S&P 500 constituents table.
+
+    Same fetch, caching and opt-out as get_live_spx_sectors().
+    """
+    if os.getenv(SKIP_LIVE_CONSTITUENTS_ENV):
+        return {}
+    _ensure_live_constituents()
+    return _live_names or {}
+
+
 def fetch_spx_tickers(sec_compatible: bool = False) -> list:
     """
     Fetch S&P 500 ticker symbols with multiple fallback sources.
@@ -237,27 +336,9 @@ def fetch_spx_tickers(sec_compatible: bool = False) -> list:
     # Try Wikipedia first
     try:
         print("Fetching S&P 500 tickers from Wikipedia...", file=sys.stderr)
-        headers = {
-            "User-Agent": (
-                "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
-                "(KHTML, like Gecko) Chrome/122.0 Safari/537.36"
-            )
-        }
-        response = requests.get(WIKI_URL, headers=headers, timeout=20)
-        response.raise_for_status()
-        
-        tables = pd.read_html(StringIO(response.text))
-        
-        # Find the table with 'Symbol' column and enough rows
-        df = None
-        for table in tables:
-            if 'Symbol' in table.columns and len(table) > 400:
-                df = table
-                break
-        
-        if df is None:
-            raise ValueError("Could not find S&P 500 constituents table")
-        
+        df = _fetch_wikipedia_constituents()
+        _remember_live_constituents(df)
+
         # Convert tickers
         if sec_compatible:
             tickers = [convert_ticker_for_sec(t) for t in df['Symbol'].tolist()]

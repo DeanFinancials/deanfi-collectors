@@ -21,6 +21,14 @@ import sys
 sys.path.insert(0, str(Path(__file__).parent.parent))
 from shared.spx_universe import get_spx_tickers
 from shared.redact import redact_secrets
+from shared.ticker_metadata import get_company_name
+
+
+def add_company_names(events: List[Dict]) -> List[Dict]:
+    """Set companyName on each event from the Schwab ticker CSV (None when unknown)."""
+    for event in events:
+        event['companyName'] = get_company_name(event.get('symbol') or '')
+    return events
 
 
 class EarningsCalendarFetcher:
@@ -181,7 +189,7 @@ class EarningsCalendarFetcher:
             if earnings_data is not None:
                 if earnings_data:
                     print(f"  ✓ {ticker}: {len(earnings_data)} earnings event(s) found")
-                    all_earnings.extend(earnings_data)
+                    all_earnings.extend(add_company_names(earnings_data))
                 else:
                     print(f"  ⚠ {ticker}: No earnings data in date range")
             # Error message already printed in fetch_earnings_calendar
@@ -224,6 +232,7 @@ class EarningsCalendarFetcher:
             'field_descriptions': {
                 'date': 'Earnings release date (YYYY-MM-DD)',
                 'symbol': 'Stock ticker symbol',
+                'companyName': 'Company name from the Schwab ticker list (null when the ticker is not listed there)',
                 'epsActual': 'Actual non-GAAP earnings per share (null if not yet reported)',
                 'epsEstimate': 'Estimated earnings per share from analyst consensus',
                 'revenueActual': 'Actual revenue in dollars (null if not yet reported)',
