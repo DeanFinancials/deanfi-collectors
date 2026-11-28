@@ -53,7 +53,7 @@ concurrency:
   cancel-in-progress: false
 ```
 
-This serialises pushes. `queue: max` keeps every pending run queued; without it GitHub keeps only one pending run and cancels older ones. Because a hung job blocks the whole queue, every job sets `timeout-minutes` (see `docs/workflows.md`). Jobs that do not push (the intraday `schedule-next` timer, the options- and stock-whales collect jobs, `ci.yml`) use their own groups so they never hold the lock; the `dst-gate` jobs take no lock.
+This serialises pushes. `queue: max` keeps every pending run queued; without it GitHub keeps only one pending run and cancels older ones. Because a hung job blocks the whole queue, every job sets `timeout-minutes` (see `docs/workflows.md`). Jobs that do not push (the intraday `schedule-next` timer, the options- and stock-whales collect jobs, `ci.yml`) use their own groups so they never hold the lock. The options- and stock-whales collect jobs share `alpaca-api`, because both use one Alpaca account's 200 requests/minute limit, so they queue instead of running at once. The `dst-gate` jobs take no lock.
 
 ## Intraday scheduling
 

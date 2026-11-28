@@ -22,6 +22,7 @@ import time
 from datetime import datetime, timezone
 from pathlib import Path
 
+import numpy as np
 import pandas as pd
 import yaml
 
@@ -127,11 +128,14 @@ def build_volume_metrics_series(data: pd.DataFrame, *, sessions: int) -> list[di
         vol_today = volumes.iloc[i]
 
         daily_change = close_today - close_prev
-        advancing_mask = daily_change > 0
-        declining_mask = daily_change < 0
-        # Tickers without a valid change are neither up nor down, so they stay
-        # out of the denominator and are listed instead.
-        valid_change = daily_change.notna()
+        # Same rule as fetch_daily_breadth.comparable_close_pairs: both closes
+        # finite and positive. Other tickers are neither up nor down, stay out
+        # of every volume sum and are listed instead.
+        valid_change = (
+            np.isfinite(close_today) & (close_today > 0) & np.isfinite(close_prev) & (close_prev > 0)
+        )
+        advancing_mask = valid_change & (daily_change > 0)
+        declining_mask = valid_change & (daily_change < 0)
 
         advancing_volume = float(vol_today[advancing_mask].sum(skipna=True))
         declining_volume = float(vol_today[declining_mask].sum(skipna=True))
@@ -178,10 +182,10 @@ def main() -> None:
             "date": "Trading date (YYYY-MM-DD)",
             "advancing_volume": "Sum of volumes for stocks up vs prior close",
             "declining_volume": "Sum of volumes for stocks down vs prior close",
-            "total_volume": "Sum of volumes for stocks with a valid change vs prior close",
+            "total_volume": "Sum of volumes for stocks with finite, positive current and prior closes",
             "volume_ratio": "advancing_volume / declining_volume",
             "advancing_volume_pct": "advancing_volume / total_volume * 100",
-            "excluded_tickers": "Tickers with no valid change vs prior close (missing current or prior close), left out of every volume sum",
+            "excluded_tickers": "Tickers whose current or prior close is missing, non-finite or not positive, left out of every volume sum",
         },
         "data": series,
     }

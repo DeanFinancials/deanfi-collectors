@@ -10,12 +10,12 @@ This collector scans the entire S&P 500 for significant options activity, identi
 - **Trade ideas**: Follow large institutional bets
 - **Market intelligence**: Identify unusual options activity before price moves
 
-`options-whales.yml` runs this once each weeknight (see `docs/workflows.md`).
+`options-whales.yml` runs this once each weekday after the close, at 23:00 UTC (see `docs/workflows.md`).
 
 ## Features
 
 - **5-session lookback**: The last 5 completed NYSE sessions (`shared/market_sessions.py`); a session counts once it has closed, early closes included. Trades are fetched from the first session's open to the last session's close, and `lookback_start`/`lookback_end` are those session dates
-- **Full contract coverage**: Contracts come from Alpaca's contracts endpoint (`/v2/options/contracts`, active plus contracts that expired inside the lookback); chain snapshots and trades are paged until `next_page_token` is null
+- **Full contract coverage**: Contracts come from Alpaca's contracts endpoint (`/v2/options/contracts`, active and inactive, so contracts that expired or were deactivated inside the lookback count). Type, strike, expiration and multiplier come from that endpoint, which also covers adjusted contracts (roots such as `AAPL1`); premium = price × multiplier × contracts; chain snapshots and trades are paged until `next_page_token` is null
 - **Dynamic thresholds**: Automatically adjusts premium thresholds per ticker to capture 5-10 top trades
 - **Sweep detection**: Identifies rapid multi-leg orders that indicate aggressive positioning
 - **Sector aggregation**: Breaks down sentiment by GICS sector
@@ -121,7 +121,7 @@ Each trade is BULLISH (call) or BEARISH (put). Aggregate sentiment (overall, big
 - **BEARISH 🔴**: ratio < 0.8
 - **NEUTRAL**: ratio from 0.8 to 1.25 inclusive
 
-With no put premium the ratio is null: any call premium is BULLISH, and no premium at all is NEUTRAL. Sweep summaries count only BULLISH and BEARISH sweeps; a NEUTRAL sweep counts in `total_count` alone.
+Premiums are compared in integer cents against the exact fractions 5/4 and 4/5, so a ratio of exactly 1.25 or 0.8 is NEUTRAL. With no put premium the ratio is null: any call premium is BULLISH, and no premium at all (an empty aggregate) is NEUTRAL. Sweep summaries count only BULLISH and BEARISH sweeps; a NEUTRAL sweep counts in `total_count` alone.
 
 ## Sweep Detection
 
@@ -137,11 +137,15 @@ Alpaca's free tier allows 200 requests/minute. The collector:
 - Limits to 180 req/min (with buffer)
 - Adds 0.35s delay between requests
 - Scans `max_workers` (6) tickers in parallel through one shared, thread-safe rate limiter: trade pages are large, so a single worker waits on latency well below the cap
-- Automatically waits and retries on 429 errors
+- Retries transient failures (429, 5xx, timeouts, connection errors) up to 3 times with doubling waits (5s, 10s, 20s)
 - Uses each endpoint's maximum page size (snapshots 1000, trades 10000, contracts 10000) and batches trades requests (100 symbols max)
-- Skips contracts with no sign of trading since the window opened (snapshot latest trade and contract `close_price_date` both older)
+- Skips a contract only when its activity signals (snapshot latest trade, contract `close_price_date`) exist and all predate the window; a contract with neither is queried
+- Drops trades below the lowest threshold tier and non-OTM trades inside each worker
 
-Per ticker it makes 1 stock-price call, 2+ contracts calls (active and inactive), 1+ snapshot pages and one or more trades pages per 100 contracts. `metadata.api_requests` records the run's total; `metadata.contracts_endpoint_failures` counts tickers whose contract list failed, which fall back to snapshot symbols (active contracts only).
+Stock prices come from one call per 100 tickers. Per ticker it makes 2+ contracts calls (active and inactive), 1+ snapshot pages and one or more trades pages per 100 contracts. `metadata.api_requests` records the run's total.
+
+### Incomplete scans
+A ticker is incomplete when any of its requests still fails after retries, or the API repeats a page cursor; its partial data is never used. Trades are deduplicated per contract by all their fields (Alpaca option trades carry no id). The collector exits 1 and writes nothing, so the last good snapshot stays published, when more than `max_incomplete_pct` (1%) of tickers are incomplete or the `deadline_minutes` (75) deadline passes. Otherwise the incomplete tickers are left out and listed in `metadata.incomplete_tickers`. A complete scan with no qualifying trades still publishes.
 
 ## Troubleshooting
 

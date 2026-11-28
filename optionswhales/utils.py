@@ -553,6 +553,10 @@ def rate_limited(limiter: RateLimiter):
 # call_put_ratio = call premium / put premium; the bounds themselves are NEUTRAL.
 BULLISH_CALL_PUT_RATIO = 1.25
 BEARISH_CALL_PUT_RATIO = 0.8
+# The same bounds as exact fractions (5/4 and 4/5), compared in integer cents
+# so a ratio of exactly 1.25 or 0.8 is never tipped by float rounding.
+_BULLISH_NUM, _BULLISH_DEN = 5, 4
+_BEARISH_NUM, _BEARISH_DEN = 4, 5
 
 
 def sentiment_direction(call_premium: float, put_premium: float) -> str:
@@ -563,12 +567,13 @@ def sentiment_direction(call_premium: float, put_premium: float) -> str:
     With no put premium the ratio is unbounded: any call premium is BULLISH,
     and no premium at all is NEUTRAL.
     """
-    if put_premium <= 0:
-        return 'BULLISH' if call_premium > 0 else 'NEUTRAL'
-    ratio = call_premium / put_premium
-    if ratio > BULLISH_CALL_PUT_RATIO:
+    call_cents = round(call_premium * 100)
+    put_cents = round(put_premium * 100)
+    if put_cents <= 0:
+        return 'BULLISH' if call_cents > 0 else 'NEUTRAL'
+    if call_cents * _BULLISH_DEN > put_cents * _BULLISH_NUM:
         return 'BULLISH'
-    if ratio < BEARISH_CALL_PUT_RATIO:
+    if call_cents * _BEARISH_DEN < put_cents * _BEARISH_NUM:
         return 'BEARISH'
     return 'NEUTRAL'
 
@@ -597,13 +602,13 @@ def calculate_sentiment(trades: List[Dict]) -> Dict[str, Any]:
             'put_count': 0,
             'call_premium': 0,
             'put_premium': 0,
-            'call_put_ratio': 0,
+            'call_put_ratio': None,
             'net_premium': 0
         }
     
     direction = sentiment_direction(call_premium, put_premium)
     # Always calls / puts (< 1 = put-heavy); null when there is no put premium.
-    ratio = call_premium / put_premium if put_premium > 0 else None
+    ratio = call_premium / put_premium if round(put_premium * 100) > 0 else None
     
     return {
         'direction': direction,

@@ -125,3 +125,19 @@ def test_volume_history_excludes_tickers_without_valid_change():
     assert row['total_volume'] == 1000
     assert row['advancing_volume_pct'] == 90.0
     assert row['excluded_tickers'] == ['NEW']
+
+
+def test_nonpositive_close_is_excluded_everywhere(breadth_module):
+    idx = pd.date_range('2025-01-01', periods=252)
+    closes = pd.DataFrame({'UP': [100.0] * 251 + [101.0],
+                           'DOWN': [100.0] * 251 + [99.0],
+                           'BAD': [0.0] * 251 + [5.0]}, index=idx)  # zero prior close: +inf % "advance"
+    volume = pd.DataFrame({'UP': [900.0] * 252, 'DOWN': [100.0] * 252, 'BAD': [1000.0] * 252}, index=idx)
+    data = {'Close': closes, 'High': closes, 'Low': closes, 'Volume': volume}
+
+    result = breadth_module.calculate_daily_breadth(
+        data, {'new_high_threshold': 0.99, 'new_low_threshold': 1.01})
+
+    assert result['advances_declines']['advances'] == 1
+    assert result['volume_metrics']['advancing_volume'] == 900
+    assert result['volume_metrics']['excluded_tickers'] == ['BAD']

@@ -69,6 +69,14 @@ def download_market_data(tickers, period="1y", cache_dir=None):
             time.sleep(30)
 
 
+def comparable_close_pairs(latest_close, prev_close):
+    """Tickers whose current and prior closes are both finite and positive."""
+    return (
+        np.isfinite(latest_close) & (latest_close > 0)
+        & np.isfinite(prev_close) & (prev_close > 0)
+    )
+
+
 def validate_breadth_closes(data):
     """Reject unusable latest sessions even when older history is nonempty."""
     if data is None or 'Close' not in data:
@@ -76,10 +84,7 @@ def validate_breadth_closes(data):
     close_prices = data['Close']
     if len(close_prices) < 2:
         raise ValueError('Breadth requires two trading sessions of closing prices')
-    comparable = (
-        np.isfinite(close_prices.iloc[-1]) & (close_prices.iloc[-1] > 0)
-        & np.isfinite(close_prices.iloc[-2]) & (close_prices.iloc[-2] > 0)
-    )
+    comparable = comparable_close_pairs(close_prices.iloc[-1], close_prices.iloc[-2])
     if not comparable.any():
         raise ValueError('No usable current/prior close pairs; refusing empty breadth snapshot')
 
@@ -147,18 +152,19 @@ def calculate_daily_breadth(data, config):
     pct_change = (daily_change / prev_close) * 100
     
     # --- Advances/Declines ---
-    advancing_stocks = daily_change > 0
-    declining_stocks = daily_change < 0
-    unchanged_stocks = daily_change == 0
+    # One validity mask for classification, volume totals and excluded_tickers.
+    valid_change = comparable_close_pairs(latest_close, prev_close)
+    advancing_stocks = valid_change & (daily_change > 0)
+    declining_stocks = valid_change & (daily_change < 0)
+    unchanged_stocks = valid_change & (daily_change == 0)
     
     advances = int(advancing_stocks.sum())
     declines = int(declining_stocks.sum())
     unchanged = int(unchanged_stocks.sum())
     
     # --- Volume Metrics ---
-    # Only tickers with a valid daily change can be advancing or declining, so
+    # Only tickers with a valid close pair can be advancing or declining, so
     # only they belong in the denominator; the rest are listed as excluded.
-    valid_change = daily_change.notna()
     excluded_tickers = sorted(str(t) for t in daily_change.index[~valid_change])
     advancing_volume = int(latest_volume[advancing_stocks].sum())
     declining_volume = int(latest_volume[declining_stocks].sum())
@@ -317,9 +323,9 @@ def main():
             'cumulative_ad_line': 'Cumulative advance-decline line (running total of net advances over time)',
             'advancing_volume': 'Total volume of stocks that advanced',
             'declining_volume': 'Total volume of stocks that declined',
-            'total_volume': 'Total volume of stocks with a valid change vs prior close',
+            'total_volume': 'Total volume of stocks with finite, positive current and prior closes',
             'advancing_volume_pct': 'advancing_volume / total_volume * 100',
-            'excluded_tickers': 'Tickers left out of the volume metrics because they have no valid change vs prior close (missing current or prior close)',
+            'excluded_tickers': 'Tickers left out of advances/declines and the volume metrics because their current or prior close is missing, non-finite or not positive',
             'volume_ratio': 'Ratio of advancing volume to declining volume',
             'stocks_near_52w_high': 'Number of stocks within 1% of their 52-week high',
             'stocks_near_52w_low': 'Number of stocks within 1% of their 52-week low',

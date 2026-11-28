@@ -2,10 +2,11 @@ name: Options Whale Trades Collection
 
 on:
   schedule:
-    # Once a night: the window is the last 5 completed sessions, so a midday run would
-    # repeat the previous night's result. 02:20 UTC starts after the 01:30 stock-whales
-    # run, which shares the Alpaca account's 200 requests/minute limit.
-    - cron: '20 2 * * 2-6'    # ~9:20pm EST / 10:20pm EDT
+    # Once each weekday after the close (6pm EST / 7pm EDT): the window is the last
+    # 5 completed sessions, and deanfi-data's combine (~04:00 UTC) must see that
+    # day's session. Alpaca's 200 requests/minute limit is shared with stock whales
+    # through the alpaca-api concurrency group.
+    - cron: '0 23 * * 1-5'
   workflow_dispatch:
     inputs:
       test_mode:
@@ -34,7 +35,7 @@ jobs:
     timeout-minutes: 90
 
     concurrency:
-      group: options-whales-collection
+      group: alpaca-api
       queue: max
       cancel-in-progress: false
     

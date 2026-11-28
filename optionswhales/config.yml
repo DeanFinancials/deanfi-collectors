@@ -119,9 +119,17 @@ rate_limiting:
   # Batch size for options trades API (API limit is 100)
   options_batch_size: 100
   
-  # Retry settings for rate limit (429) errors
+  # Retries for transient failures (429, 5xx, timeouts, connection errors);
+  # the wait doubles each retry (5s, 10s, 20s), capped at 60s
   retry_attempts: 3
   retry_wait_seconds: 5
+
+  # Fail closed: the collector exits 1 and writes nothing when more than this
+  # percent of tickers could not be fetched completely, or when the deadline
+  # passes, so the last good snapshot stays published. The deadline sits
+  # inside the workflow's 90-minute job timeout.
+  max_incomplete_pct: 1.0
+  deadline_minutes: 75
 
 # Output Settings
 # ---------------
