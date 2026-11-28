@@ -76,8 +76,18 @@ def test_fetch_window_resumes_at_the_cursor_and_stops_at_available_data():
     start, end = store_mod.fetch_window(session, "AAPL", noon)
     assert (start, end) == (datetime(2026, 11, 27, 16, 0, tzinfo=timezone.utc), noon)
 
+    # A cursor at the window end is not completion: the end is inclusive and is read again.
+    late = datetime(2026, 11, 28, 3, 0, tzinfo=timezone.utc)
+    window_end = datetime(2026, 11, 28, 1, 0, tzinfo=timezone.utc)
     session.ticker("AAPL").covered_through = "2026-11-28T01:00:00.000000Z"
-    assert store_mod.fetch_window(session, "AAPL", datetime(2026, 11, 28, 3, 0, tzinfo=timezone.utc)) is None
+    assert store_mod.fetch_window(session, "AAPL", late) == (window_end, window_end)
+    assert not session.is_complete(["AAPL"])
+    # Caught up to the available data (not the window end): nothing to read yet.
+    session.ticker("AAPL").covered_through = "2026-11-27T17:00:00.000000Z"
+    assert store_mod.fetch_window(session, "AAPL", noon) is None
+
+    session.ticker("AAPL").complete = True
+    assert store_mod.fetch_window(session, "AAPL", late) is None
     assert session.is_complete(["AAPL"])
     assert not session.is_complete(["AAPL", "MSFT"])
 
@@ -108,6 +118,7 @@ def test_store_round_trip_and_prune(tmp_path):
     assert loaded.tickers["AAPL"].trades[0]["i"] == 7
     assert loaded.tickers["AAPL"].covered_through == "2026-11-27T20:00:00.000000Z"
     assert loaded.tickers["AAPL"].closing_price == 278.5
+    assert loaded.tickers["AAPL"].complete is False
 
     removed = store.prune([date(2026, 11, 27)])
     assert [p.name for p in removed] == ["2026-11-10.json"]
@@ -159,6 +170,13 @@ def test_canceled_and_corrected_trades():
     ts = store_mod.TickerSession()
     ts.note_closing_print(dict(raw(5, 900_000, conditions=(" ", "6")), u="canceled"))
     assert ts.closing_price is None
+    # A canceled auction print falls back to the next largest closing print.
+    ts.note_closing_print(raw(6, 900_000, price=317.1, conditions=(" ", "6"), x="N"))
+    ts.note_closing_print(raw(7, 100, price=317.2, conditions=(" ", "6"), x="P"))
+    assert ts.closing_price == 317.1
+    ts.remove_trades([("N", 6)])
+    assert ts.closing_price == 317.2
+    ts.closes = []
 
     ts.add_trades([store_mod.compact_trade(raw(1), 1_000_000), store_mod.compact_trade(raw(2), 2_000_000)], keep=5)
     ts.remove_trades([("D", 1)])
@@ -167,3 +185,8 @@ def test_canceled_and_corrected_trades():
     corrected = store_mod.compact_trade(dict(raw(2, price=101.0), u="corrected"), 2_020_000)
     ts.add_trades([corrected], keep=5)
     assert [(t["i"], t["v"], t.get("u")) for t in ts.trades] == [(2, 2_020_000, "corrected")]
+
+
+def test_shift_ts_keeps_nanoseconds():
+    assert store_mod.shift_ts("2026-11-27T15:00:00.123456789Z", -10) == "2026-11-27T14:59:50.123456789Z"
+    assert store_mod.shift_ts("2026-11-28T00:00:05Z", -10) == "2026-11-27T23:59:55Z"

@@ -73,10 +73,11 @@ class FakeAlpaca:
             self.clock[0] += 1
         status = self.fail(symbol, kind, params) if self.fail else None
         if status:
-            return Response(status, {"message": "error"})
+            status, message = status if isinstance(status, tuple) else (status, "error")
+            return Response(status, {"message": message})
         start, end = ns(params["start"]), ns(params["end"])
         if kind == "trades":
-            rows = sorted((t for t in self.trades.get(symbol, []) if start <= ns(t["t"]) < end), key=lambda t: ns(t["t"]))
+            rows = sorted((t for t in self.trades.get(symbol, []) if start <= ns(t["t"]) <= end), key=lambda t: ns(t["t"]))
             offset = int(params.get("page_token") or 0)
             limit = params["limit"]
             more = offset + limit < len(rows)
@@ -150,7 +151,8 @@ def test_collect_labels_trades_and_leaves_unclassifiable_ones_unknown(env, monke
     # Only the three classifiable trades cost a quote request; the end keeps nanoseconds.
     quotes = api.kinds("quotes")
     assert len(quotes) == 3
-    assert "2026-11-27T15:00:00.123456789Z" in [p["end"] for _, _, p in quotes]
+    assert ("2026-11-27T14:59:50.123456789Z", "2026-11-27T15:00:00.123456789Z") in [
+        (p["start"], p["end"]) for _, _, p in quotes]
     assert metadata["direction_unknown"] == {"closing_price": 1, "late_report": 1}
     assert metadata["direction_pending"] == 0
 
@@ -161,6 +163,7 @@ def test_collect_labels_trades_and_leaves_unclassifiable_ones_unknown(env, monke
     session = store.load(SESSION)
     assert session.tickers["JPM"].covered_through == "2026-11-28T01:00:00.000000Z"
     assert session.tickers["JPM"].closing_price == 322.96  # the auction, not the small print
+    assert all(session.tickers[t].complete for t in ("JPM", "AAPL"))
     assert 9 not in [t["i"] for t in session.tickers["JPM"].trades]  # canceled print dropped
 
 
@@ -180,7 +183,7 @@ def test_rejected_continuation_page_keeps_the_cursor_and_resumes(env, monkeypatc
         if symbol == "JPM" and kind == "trades" and params.get("page_token") == "2":
             return 422
         if symbol == "GONE":
-            return 422  # first page rejected: a symbol Alpaca does not know is read
+            return 400, "invalid symbol: GONE"  # Alpaca's answer for a symbol it cannot parse
     (all_trades, _, metadata), store = run(monkeypatch, tmp_path, FakeAlpaca(TRADES, QUOTES, fail=fail),
                                            tickers=("JPM", "AAPL", "GONE"))
     session = store.load(SESSION)
@@ -285,5 +288,110 @@ def test_empty_view_keeps_the_full_summary_shape():
     full = whales.build_summary_json({"JPM": [record]}, {}, cfg)
     empty = whales.build_summary_json({}, {}, cfg)
     assert set(empty) == set(full)
+    assert empty["tier_breakdown"] == {tier: {"count": 0, "value": 0, "dark_pool_count": 0}
+                                       for tier in ("notable", "large", "whale", "mega_whale")}
     for key in ("overall_sentiment", "dark_pool_sentiment", "lit_exchange_sentiment"):
         assert set(empty[key]) == set(full[key])
+
+
+def test_bad_shared_parameter_is_an_error_not_a_rejected_symbol(env, monkeypatch, tmp_path):
+    # Alpaca answers a bad parameter with a 400 too, but not "invalid symbol".
+    api = FakeAlpaca(TRADES, QUOTES, fail=lambda s, k, p: (400, "invalid limit: larger than the allowed maximum"))
+    with pytest.raises(SystemExit):
+        run(monkeypatch, tmp_path, api)
+    assert not (tmp_path / "2026-11-27.json").exists() or not whales.SessionStore(tmp_path).load(SESSION).tickers["JPM"].complete
+
+
+def test_many_rejected_symbols_fail_the_run_and_keep_cursors(env, monkeypatch, tmp_path):
+    tickers = ("JPM", "AAPL", "BAD1", "BAD2")
+    api = FakeAlpaca(TRADES, QUOTES, fail=lambda s, k, p: (400, f"invalid symbol: {s}") if s.startswith("BAD") else None)
+    with pytest.raises(SystemExit):
+        run(monkeypatch, tmp_path, api, tickers=tickers)
+    session = whales.SessionStore(tmp_path).load(SESSION)
+    assert all(not session.tickers.get(t, whales.TickerSession()).complete for t in ("BAD1", "BAD2"))
+
+
+def test_failure_after_a_trade_at_the_window_end_does_not_complete_the_session(env, monkeypatch, tmp_path):
+    end = "2026-11-28T01:00:00.0Z"  # Nov 27 window end; Alpaca's end bound is inclusive
+    trades = {"JPM": [trade(1, 20_000, 322.0, "2026-11-27T15:00:00.0Z"),
+                      trade(2, 10_000, 323.0, end), trade(3, 10_000, 324.0, end)]}
+    failed = []
+
+    def fail(symbol, kind, params):
+        if kind == "trades" and params.get("page_token") == "2" and not failed:
+            failed.append(True)
+            return 500
+    run(monkeypatch, tmp_path, FakeAlpaca(trades, fail=fail), tickers=("JPM",))
+    ticker = whales.SessionStore(tmp_path).load(SESSION).tickers["JPM"]
+    assert ticker.covered_through == end and not ticker.complete
+
+    run(monkeypatch, tmp_path, FakeAlpaca(trades), tickers=("JPM",))
+    ticker = whales.SessionStore(tmp_path).load(SESSION).tickers["JPM"]
+    assert ticker.complete and sorted(t["i"] for t in ticker.trades) == [1, 2, 3]
+
+
+def test_rate_limiter_wait_past_the_deadline_sends_nothing(env, monkeypatch, tmp_path):
+    clock = [0.0]
+    monkeypatch.setattr(whales.time, "monotonic", lambda: clock[0])
+
+    class SlowLimiter:
+        def wait_if_needed(self):
+            clock[0] += 60  # the limiter waited a minute
+
+    api = FakeAlpaca(TRADES, QUOTES)
+    monkeypatch.setattr(whales.requests, "get", api)
+    client = whales.AlpacaStockClient("k", "s", SlowLimiter())
+    session = whales.SessionFile(SESSION)
+    result = whales.scan_ticker(client, "JPM", session, datetime(2026, 11, 28, 2, tzinfo=timezone.utc), 30.0, config())
+    assert api.requests == []
+    assert not result["requested"] and not result["error"] and not result["finished"]
+    assert client.get_quote_at("JPM", "2026-11-27T15:00:00Z", 10, deadline=1.0) == (None, "deadline")
+
+
+def test_quote_errors_are_capped_per_trade(env, monkeypatch, tmp_path):
+    trades = {"AAPL": TRADES["AAPL"]}
+    fail = lambda symbol, kind, params: 500 if kind == "quotes" else None
+    for attempt in (1, 2):
+        (all_trades, _, metadata), store = run(monkeypatch, tmp_path, FakeAlpaca(trades, fail=fail), tickers=("AAPL",))
+        assert by_value(all_trades["AAPL"]) == [(3_580_000.0, "UNKNOWN", None)]
+        assert metadata["direction_pending"] == 1
+        assert store.load(SESSION).tickers["AAPL"].trades[0]["qerr"] == attempt
+    (all_trades, _, metadata), _ = run(monkeypatch, tmp_path, FakeAlpaca(trades, fail=fail), tickers=("AAPL",))
+    assert by_value(all_trades["AAPL"]) == [(3_580_000.0, "UNKNOWN", "no_quote")]
+    assert metadata["direction_pending"] == 0
+
+
+def test_correction_retires_the_stored_copy_and_the_store_keeps_a_buffer(env, monkeypatch, tmp_path):
+    # 24 trades above the top $250M tier: the view shows only hard_max (20); the store keeps 24.
+    many = [trade(100 + n, 300_000 + n, 1_000.0, f"2026-11-27T15:{n:02d}:00.0Z") for n in range(24)]
+    (all_trades, _, _), store = run(monkeypatch, tmp_path, FakeAlpaca({"KEYS": many}), tickers=("KEYS",))
+    assert len(all_trades["KEYS"]) == 20
+    assert len(store.load(SESSION).tickers["KEYS"].trades) == 24
+
+    # A correction of trade 100 to $500K (no longer qualifying) removes the stored $300M copy.
+    api = FakeAlpaca({"KEYS": [trade(100, 1_000, 500.0, "2026-11-27T15:00:00.0Z", u="corrected")]})
+    monkeypatch.setattr(whales.requests, "get", api)
+    client = whales.AlpacaStockClient("k", "s", whales.RateLimiter(1000))
+    session = store.load(SESSION)
+    session.tickers["KEYS"].complete = False
+    session.tickers["KEYS"].covered_through = None
+    result = whales.scan_ticker(client, "KEYS", session, datetime(2026, 11, 28, 2, tzinfo=timezone.utc), 1e12, config())
+    ticker = session.tickers["KEYS"]
+    ticker.remove_trades(result["invalidated"])
+    ticker.add_trades(result["candidates"], 25)
+    assert 100 not in [t["i"] for t in ticker.trades] and len(ticker.trades) == 23
+
+
+@pytest.mark.parametrize("token, status, message, expected", [
+    (None, 400, "invalid symbol: BAD SYM", "rejected"),
+    (None, 400, "invalid limit: larger than the allowed maximum of 10000", "error"),
+    (None, 422, "error", "error"),
+    ("2", 400, "invalid symbol: JPM", "error"),  # never on a continuation page
+])
+def test_only_an_invalid_symbol_on_the_first_page_is_a_rejection(env, monkeypatch, token, status, message, expected):
+    api = FakeAlpaca(TRADES, fail=lambda s, k, p: (status, message) if p.get("page_token") == token else None)
+    monkeypatch.setattr(whales.requests, "get", api)
+    client = whales.AlpacaStockClient("k", "s", whales.RateLimiter(1000))
+    pages = list(client.iter_trade_pages("JPM", datetime(2026, 11, 27, 9, tzinfo=timezone.utc),
+                                         datetime(2026, 11, 28, 1, tzinfo=timezone.utc), 2))
+    assert pages[-1][1] == expected

@@ -57,7 +57,11 @@ jobs:
 
       - name: Record session store base
         id: store
-        run: echo "base=$(python3 scripts/publish_stock_whales.py base data-cache)" >> "$GITHUB_OUTPUT"
+        run: |
+          set -euo pipefail
+          base=$(python3 scripts/publish_stock_whales.py base data-cache) || exit 1
+          if [ -z "$base" ]; then echo "::error::Could not read the session store base"; exit 1; fi
+          echo "base=$base" >> "$GITHUB_OUTPUT"
 
       - name: Set up Python
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
@@ -137,6 +141,7 @@ jobs:
           STORE_BASE: ${{ needs.fetch-stock-whales.outputs.store_base }}
         run: |
           set -euo pipefail
+          if [ -z "${STORE_BASE:-}" ]; then echo "::error::Missing session store base from the collect job"; exit 1; fi
           git -C data-cache config user.name "github-actions[bot]"
           git -C data-cache config user.email "github-actions[bot]@users.noreply.github.com"
           if [ "$EVENT_NAME" = "workflow_dispatch" ]; then RUN_TYPE="manual"; else RUN_TYPE="scheduled"; fi

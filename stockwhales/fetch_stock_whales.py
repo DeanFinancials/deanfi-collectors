@@ -59,6 +59,7 @@ from session_store import (
     is_invalidated,
     parse_ts,
     recent_sessions,
+    shift_ts,
     trade_key,
     unclassifiable_reason,
 )
@@ -84,6 +85,10 @@ from utils import (
 # =============================================================================
 # CONFIGURATION LOADING
 # =============================================================================
+
+# Written next to the outputs: the session files the store holds after this run.
+SESSION_MANIFEST = "stock_whale_sessions_manifest.json"
+
 
 def load_config() -> Dict:
     """Load configuration from config.yml"""
@@ -128,13 +133,18 @@ class AlpacaStockClient:
         """
         Make a rate-limited API request, retrying a 429 with backoff.
 
-        Returns the response JSON, or None on error. A retry is not started once the
-        `deadline` (time.monotonic()) has passed. The HTTP status of the last attempt
-        (None for a network error) is kept per thread in self._local.status.
+        Returns the response JSON, or None on error. Nothing is sent once the `deadline`
+        (time.monotonic()) has passed, including after a rate-limiter or 429 wait. The
+        outcome of the last attempt is kept per thread: self._local.status (HTTP status,
+        None for a network error, 'deadline') and self._local.message (error message).
         """
         url = f"{self.BASE_URL}{endpoint}"
+        self._local.message = ''
         for attempt in range(self.MAX_RETRIES + 1):
             self.rate_limiter.wait_if_needed()
+            if deadline is not None and time.monotonic() >= deadline:
+                self._local.status = 'deadline'
+                return None
             try:
                 response = requests.get(url, headers=self.headers, params=params, timeout=30)
             except requests.exceptions.RequestException as e:
@@ -145,6 +155,10 @@ class AlpacaStockClient:
             if response.status_code == 200:
                 return response.json()
             if response.status_code != 429:
+                try:
+                    self._local.message = str((response.json() or {}).get('message', ''))
+                except ValueError:
+                    self._local.message = ''
                 print(f"API error {response.status_code}: {response.text[:200]}")
                 return None
             wait = self.RETRY_BASE_SECONDS * 2 ** attempt
@@ -160,7 +174,9 @@ class AlpacaStockClient:
         """
         Yield pages of SIP trades in [start, end), oldest first, following next_page_token.
 
-        Yields (trades, ok). ok is False when a request failed, after which iteration stops.
+        Yields (trades, status): 'ok' for a page read, 'last' for the final page (no page
+        token left), or, ending the iteration, 'rejected' (Alpaca rejected the symbol itself
+        on the first page), 'deadline' (budget spent before sending) or 'error'.
         Pages are requested lazily, so a caller that stops iterating requests no more.
         """
         endpoint = f"/v2/stocks/{symbol}/trades"
@@ -175,15 +191,22 @@ class AlpacaStockClient:
         while True:
             response = self._request(endpoint, params, deadline)
             if response is None:
-                # A symbol Alpaca rejects outright (400/404/422 on its first page) has no
-                # data to read; treat it as read so the session can complete. A failed
-                # continuation page, or any other error, is retried next run.
-                rejected = first_page and getattr(self._local, 'status', None) in (400, 404, 422)
-                yield [], rejected
+                status = getattr(self._local, 'status', None)
+                # Alpaca answers a symbol it cannot parse with 400 {"message": "invalid
+                # symbol: ..."} (an unknown but well-formed symbol is a 200 with no trades).
+                # Only that, on the first page, means the symbol has nothing to read; a bad
+                # shared parameter or a failed continuation page is an error, retried next run.
+                if status == 'deadline':
+                    yield [], 'deadline'
+                elif first_page and status in (400, 404, 422) and \
+                        getattr(self._local, 'message', '').lower().startswith('invalid symbol'):
+                    yield [], 'rejected'
+                else:
+                    yield [], 'error'
                 return
             first_page = False
-            yield response.get('trades') or [], True
             token = response.get('next_page_token')
+            yield response.get('trades') or [], 'ok' if token else 'last'
             if not token:
                 return
             params = {**params, 'page_token': token}
@@ -194,13 +217,14 @@ class AlpacaStockClient:
         The last SIP quote at or before `timestamp` (Alpaca RFC-3339, nanoseconds kept),
         looking back at most `lookback_seconds`.
 
-        Returns (quote or None, ok). ok is False when the request failed.
+        Returns (quote or None, status): status is 'ok', 'deadline' (budget spent before
+        sending) or 'error'.
         """
         endpoint = f"/v2/stocks/{symbol}/quotes"
         params = {
-            'start': format_ts(parse_ts(timestamp) - timedelta(seconds=lookback_seconds)),
-            # The trade's own timestamp, not a microsecond-truncated copy, so a quote
-            # in the same microsecond but before the trade is still found.
+            # Both bounds keep the trade's nanoseconds, so a quote in the same microsecond
+            # but before the trade is found, and the lookback is exactly lookback_seconds.
+            'start': shift_ts(timestamp, -lookback_seconds),
             'end': timestamp,
             'limit': 1,
             'sort': 'desc',
@@ -208,9 +232,9 @@ class AlpacaStockClient:
         }
         response = self._request(endpoint, params, deadline)
         if response is None:
-            return None, False
+            return None, 'deadline' if getattr(self._local, 'status', None) == 'deadline' else 'error'
         quotes = response.get('quotes') or []
-        return (quotes[0] if quotes else None), True
+        return (quotes[0] if quotes else None), 'ok'
 
 
 # =============================================================================
@@ -224,16 +248,17 @@ def scan_ticker(client: 'AlpacaStockClient', ticker: str, session: SessionFile,
 
     Candidates are ordinary trades (see session_store.EXCLUDED_CONDITIONS) worth at least
     thresholds.minimum_value. The returned cursor is where the next run should resume:
-    the window end when every page was read, else the last trade timestamp read. Nothing
-    is requested once `deadline` (time.monotonic()) has passed.
+    the read end when the last page was read, else the last trade timestamp read.
+    `complete` is set only when the last page up to the session window end was read.
+    Nothing is sent once `deadline` (time.monotonic()) has passed; that is a budget cut.
     """
     result = {'ticker': ticker, 'candidates': [], 'closing_prints': [], 'invalidated': [], 'cursor': None,
-              'raw_trades': 0, 'pages': 0, 'requested': False, 'finished': False, 'error': False}
+              'raw_trades': 0, 'pages': 0, 'requested': False, 'finished': False, 'complete': False,
+              'rejected': False, 'error': False}
     alpaca_ticker = convert_ticker_for_alpaca(ticker)
     if alpaca_ticker is None:
         # Deliberately skipped symbol: mark the session read so it can complete.
-        result['finished'] = True
-        result['cursor'] = format_ts(session.window[1])
+        result.update(finished=True, complete=True, cursor=format_ts(session.window[1]))
         return result
     window = fetch_window(session, ticker, available_until)
     if window is None:
@@ -247,15 +272,24 @@ def scan_ticker(client: 'AlpacaStockClient', ticker: str, session: SessionFile,
 
     result['requested'] = True
     last_ts = None
-    for trades, ok in client.iter_trade_pages(alpaca_ticker, start, end, page_limit, deadline):
-        if not ok:
+    for trades, status in client.iter_trade_pages(alpaca_ticker, start, end, page_limit, deadline):
+        if status == 'rejected':
+            result['rejected'] = True
+            break
+        if status == 'error':
             result['error'] = True
+            break
+        if status == 'deadline':
+            result['requested'] = result['pages'] > 0  # nothing sent: a budget cut, not an attempt
             break
         result['pages'] += 1
         result['raw_trades'] += len(trades)
         for trade in trades:
-            if is_invalidated(trade):
+            # A canceled or incorrect row, and the key a correction reuses, retire any
+            # stored copy before the row itself is considered.
+            if is_invalidated(trade) or trade.get('u') == 'corrected':
                 result['invalidated'].append(trade_key(trade))
+            if is_invalidated(trade):
                 continue
             if is_closing_print(trade):
                 result['closing_prints'].append(trade)
@@ -264,15 +298,17 @@ def scan_ticker(client: 'AlpacaStockClient', ticker: str, session: SessionFile,
                 result['candidates'].append(compact_trade(trade, value))
         if trades:
             last_ts = trades[-1].get('t')
+        if status == 'last':
+            result['finished'] = True
+            break
         if time.monotonic() >= deadline:
             break
-    else:
-        result['finished'] = True
 
     if result['finished']:
         result['cursor'] = format_ts(end)
+        result['complete'] = end >= session.window[1]
     elif last_ts:
-        # Resume at the last timestamp read; trade-id dedupe drops the overlap.
+        # Resume at the last timestamp read (inclusive); trade-id dedupe drops the overlap.
         result['cursor'] = last_ts
     return result
 
@@ -315,15 +351,23 @@ def apply_unclassifiable_reason(stored: Dict, closing_price: Optional[float], re
 def resolve_direction(client: 'AlpacaStockClient', ticker: str, stored: Dict, config: Dict,
                       deadline: Optional[float] = None) -> bool:
     """
-    Classify a stored trade against the quote in force when it printed. Returns False on a failed request.
+    Classify a stored trade against the quote in force when it printed. Returns False when
+    it is still unclassified (the request failed or the budget was spent).
 
-    Sets stored 'basis': 'quote' (labelled from a quote) or 'no_quote' (no quote within the lookback).
+    Sets stored 'basis': 'quote' (labelled from a quote) or 'no_quote' (no quote within the
+    lookback, or the quote request failed in direction.max_quote_errors runs; the failure
+    count is stored as 'qerr').
     """
     alpaca_ticker = convert_ticker_for_alpaca(ticker)
     direction_config = config.get('direction', {})
-    quote, ok = client.get_quote_at(alpaca_ticker, stored['t'], direction_config.get('quote_lookback_seconds', 10), deadline)
-    if not ok:
+    quote, status = client.get_quote_at(alpaca_ticker, stored['t'], direction_config.get('quote_lookback_seconds', 10), deadline)
+    if status == 'deadline':
         return False
+    if status != 'ok':
+        stored['qerr'] = stored.get('qerr', 0) + 1
+        if stored['qerr'] < direction_config.get('max_quote_errors', 3):
+            return False
+        quote = None
     info = infer_trade_direction(
         stored.get('p'),
         quote.get('bp') if quote else None,
@@ -563,7 +607,10 @@ def build_summary_json(all_trades: Dict[str, List[Dict]],
             }
     
     # Tier breakdown
+    # Every tier is present, with zeros when it has no trades (the website reads all four).
     tier_counts = defaultdict(lambda: {'count': 0, 'value': 0, 'dark_pool_count': 0})
+    for tier in config.get('tier_labels', {}):
+        tier_counts[tier]
     for trade in flat_trades:
         tier = trade.get('tier', 'unknown')
         tier_counts[tier]['count'] += 1
@@ -778,7 +825,7 @@ def collect_whale_trades(tickers: List[str], config: Dict, store: SessionStore,
     # Basic plan: SIP data only once it is 15 minutes old.
     available_until = now - timedelta(minutes=collection.get('sip_delay_minutes', 16))
     lookback = collection['lookback_trading_days']
-    keep_per_ticker = config['thresholds']['hard_max']
+    keep_per_ticker = max(collection.get('keep_per_ticker', 25), config['thresholds']['hard_max'])
     workers = config['rate_limiting'].get('workers', 4)
 
     regular_closes = get_nyse_regular_closes(now - timedelta(days=lookback * 2 + 20), now)
@@ -796,7 +843,9 @@ def collect_whale_trades(tickers: List[str], config: Dict, store: SessionStore,
     pages = 0
     errors = set()
     unfinished = set()
-    attempted = set()
+    attempts = 0
+    successes = 0  # ticker-session reads that read at least one page without an error
+    rejected = []  # (session, ticker): symbols Alpaca rejected as invalid
     # Newest first: today's session stays current while older ones backfill with what is left.
     for session_date in reversed(sessions):
         session = session_files[session_date]
@@ -816,11 +865,14 @@ def collect_whale_trades(tickers: List[str], config: Dict, store: SessionStore,
                     ticker_session.note_closing_print(trade)
                 if result['cursor']:
                     ticker_session.covered_through = result['cursor']
+                ticker_session.complete = ticker_session.complete or result['complete']
                 raw_trades += result['raw_trades']
                 pages += result['pages']
-                if result['requested']:
-                    attempted.add(result['ticker'])
-                if result['error']:
+                attempts += result['requested']
+                successes += result['requested'] and result['pages'] > 0 and not result['error']
+                if result['rejected']:
+                    rejected.append((session, result['ticker']))
+                elif result['error']:
                     errors.add(result['ticker'])
                 elif not result['finished']:
                     unfinished.add(result['ticker'])
@@ -829,9 +881,23 @@ def collect_whale_trades(tickers: List[str], config: Dict, store: SessionStore,
             print(f"Session {session_date}: read {pages:,} pages so far; "
                   f"{len(unfinished)} tickers cut by the budget, {len(errors)} with request errors")
 
-    # An Alpaca outage: every ticker read failed. Fail before anything is published over
-    # the last good view (the store is unchanged by failed reads).
-    assert_enough_succeeded(len(attempted - errors), len(attempted), label="stockwhales scan")
+    # An Alpaca outage: every read failed. Fail before anything is published over the last
+    # good view. Partial progress (any successful read) still publishes.
+    assert_enough_succeeded(successes, attempts, label="stockwhales scan")
+
+    # A symbol Alpaca rejects as invalid has nothing to read, so its session is marked read.
+    # Many rejections at once mean a bad request, not bad symbols: fail and keep the cursors.
+    rejected_tickers = {ticker for _, ticker in rejected}
+    # One invalid symbol is tolerated; more than 3, or more than 5% of the tickers, is not.
+    if len(rejected_tickers) > max(1, min(3, int(0.05 * len(tickers)))):
+        print(f"❌ stockwhales scan: Alpaca rejected {len(rejected_tickers)} symbols as invalid "
+              f"({', '.join(sorted(rejected_tickers)[:10])}); refusing to mark them read.", file=sys.stderr)
+        sys.exit(1)
+    for session, ticker in rejected:
+        ticker_session = session.ticker(ticker)
+        ticker_session.covered_through = format_ts(session.window[1])
+        ticker_session.complete = True
+        store.save(session)
 
     # 2. Select across sessions: every complete session, plus the newest one while it is
     # still being read. A partly read older session would understate its activity.
@@ -846,8 +912,7 @@ def collect_whale_trades(tickers: List[str], config: Dict, store: SessionStore,
         records = []
         for d in view:
             ticker_session = session_files[d].tickers.get(ticker, TickerSession())
-            session_read = ticker_session.covered_through is not None and \
-                parse_ts(ticker_session.covered_through) >= session_files[d].window[1]
+            session_read = ticker_session.complete
             for stored in ticker_session.trades:
                 record = trade_record(ticker, stored)
                 record['_closing'] = (ticker_session.closing_price, regular_closes.get(d), session_read)
@@ -912,6 +977,7 @@ def collect_whale_trades(tickers: List[str], config: Dict, store: SessionStore,
         "tickers_scanned": len(tickers),
         "tickers_with_whales": len(all_trades),
         "tickers_skipped": len(errors),
+        "tickers_rejected": len(rejected_tickers),
         "tickers_cut_by_budget": len(unfinished),
         "total_raw_trades_scanned": raw_trades,
         "pages_read": pages,
@@ -988,6 +1054,12 @@ def main():
     
     with open(trades_path, 'w') as f:
         json.dump(trades_json, f, indent=2, default=str)
+
+    # The publisher replaces the published store with exactly these files, and refuses an
+    # artifact whose store does not match this manifest.
+    session_files = sorted(p.name for p in store_dir.glob('*.json'))
+    with open(output_dir / SESSION_MANIFEST, 'w') as f:
+        json.dump({"count": len(session_files), "files": session_files}, f, indent=2)
     
     if verbose:
         print(f"Saved summary to: {summary_path}")

@@ -79,8 +79,8 @@ The view covers the last **5 NYSE sessions**, each the 4:00am-8:00pm ET extended
 
 Alpaca's Basic plan allows 200 requests/minute and SIP data only once it is 15 minutes old, and the trades endpoint has no size filter, so one run cannot read a whole session for 500 tickers. The workflow runs hourly in market hours plus once after 8pm ET. Each run:
 
-1. Reads every ticker forward from its cursor to 16 minutes ago, newest session first, paging through every trade, until `scan_budget_minutes`. No request starts after the budget; a ticker cut by it (including one not reached) resumes from the last trade read. A failed page also leaves the cursor at the last trade read; only a symbol Alpaca rejects on its first page (400/404/422) counts as read. A 429 is retried at most 4 times (5, 10, 20, 40s), never past the budget. If every ticker read fails, the run exits non-zero and nothing is published.
-2. Keeps each session's 20 largest qualifying trades per ticker in `sessions/YYYY-MM-DD.json` (published to deanfi-data `stock-whales/sessions/`; `keep_sessions` files are kept).
+1. Reads every ticker forward from its cursor to 16 minutes ago, newest session first, paging through every trade, until `scan_budget_minutes`. Nothing is sent after the budget, including after a rate-limit wait; a ticker cut by it (including one not reached) resumes from the last trade read. A failed page also leaves the cursor at the last trade read. A ticker's session is complete only when its last page up to the window end was read (Alpaca's `end` is inclusive), so a failure right after a trade at the window end is read again. A symbol Alpaca rejects on its first page with `invalid symbol` counts as read. Up to 3 such symbols (fewer when that is over 5% of the tickers, but always 1) are tolerated; more fail the run without marking any of them read. A 429 is retried at most 4 times (5, 10, 20, 40s), never past the budget. If no read succeeds, the run exits non-zero and nothing is published; partial progress publishes.
+2. Keeps each session's 25 largest qualifying trades per ticker (`keep_per_ticker`; at most 20 are shown, so a canceled trade leaves the next one in place) in `sessions/YYYY-MM-DD.json` (published to deanfi-data `stock-whales/sessions/`; `keep_sessions` files are kept).
 3. Selects whale trades from every **complete** session plus the newest session while it is still being read. A partly read older session stays out, so a slow backfill never understates a day.
 4. Labels selected trades that no quote can classify (see Trades left UNKNOWN), then classifies the rest that have no direction yet from quotes, largest first, until `run_budget_minutes`. Quote directions are stored, so each trade is looked up once.
 
@@ -194,9 +194,9 @@ Some trades have no valid quote to compare against. They get direction `UNKNOWN`
 
 | `direction_basis` | Trade | Why no quote applies |
 |---|---|---|
-| `closing_price` | Extended-hours print (`T` or `U`) after the session's regular close (NYSE calendar, so 1pm ET on early-close days) at exactly the closing auction price | Trades done at the close and reported after it, mostly dark (`D`). The auction set the price, so the post-close quote says nothing about the aggressor. The closing price is the largest closing print (`6`) read for that ticker and session (`close` in the session file). |
+| `closing_price` | Extended-hours print (`T` or `U`) after the session's regular close (NYSE calendar, so 1pm ET on early-close days) at exactly the closing auction price | Trades done at the close and reported after it, mostly dark (`D`). The auction set the price, so the post-close quote says nothing about the aggressor. The closing price is the largest closing print (`6`) read for that ticker and session (`closes` in the session file keeps them all, so a canceled or corrected auction print falls back to the next). |
 | `late_report` | Reported out of sequence or late (`Z`, `U`, `L`) | Alpaca gives only the report time. The trade executed earlier, so the quote at the report time is not the one it traded against. |
-| `no_quote` | No quote in the 10s before the trade | Thin extended-hours quoting. A wider lookback would label trades against stale quotes. |
+| `no_quote` | No quote in the 10s before the trade, or the quote request failed in `max_quote_errors` (3) runs | Thin extended-hours quoting. A wider lookback would label trades against stale quotes. |
 
 `closing_price` and `late_report` trades cost no quote request. Both labels are re-checked every run, so a stored label follows the session's closing price if it first appears or changes in a later run. An after-close `T`/`U` print read before its session's closing print stays pending (no quote spent) until the closing print is read or the ticker's session is read to its end.
 
@@ -213,7 +213,7 @@ S&P 500 Tickers (via shared/spx_universe.py)
 fetch_stock_whales.py
        │
        ├─► Alpaca /v2/stocks/{symbol}/trades (every page since the cursor, SIP feed)
-       │        └─► sessions/YYYY-MM-DD.json (cursor + 20 largest qualifying trades per ticker)
+       │        └─► sessions/YYYY-MM-DD.json (cursor + 25 largest qualifying trades per ticker)
        │
        ▼
 Dynamic Threshold Selection across the sessions in view

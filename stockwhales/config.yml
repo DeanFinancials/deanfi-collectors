@@ -15,6 +15,10 @@ collection:
   # Session files kept in the store (older ones are deleted)
   keep_sessions: 10
 
+  # Largest qualifying trades stored per ticker and session. Above thresholds.hard_max
+  # (20 shown) so a canceled trade leaves the next largest to take its place.
+  keep_per_ticker: 25
+
   # Trades per page (Alpaca maximum 10000)
   page_limit: 10000
 
@@ -103,6 +107,9 @@ direction:
   
   # Direction uses the last SIP quote at most this many seconds before the trade
   quote_lookback_seconds: 10
+
+  # A trade whose quote request fails in this many runs is left UNKNOWN (basis no_quote)
+  max_quote_errors: 3
 
   # Quote position thresholds for direction inference
   near_ask_threshold: 0.7    # >= 70% of spread = near ask

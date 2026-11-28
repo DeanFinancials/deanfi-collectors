@@ -11,7 +11,7 @@ built from those files.
 
 import heapq
 import json
-from datetime import date, datetime, time, timezone
+from datetime import date, datetime, time, timedelta, timezone
 from pathlib import Path
 from typing import Dict, Iterable, List, Optional
 from zoneinfo import ZoneInfo
@@ -121,6 +121,13 @@ def format_ts(value: datetime) -> str:
     return value.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
 
 
+def shift_ts(value: str, seconds: int) -> str:
+    """An Alpaca UTC timestamp moved by whole seconds, keeping all its fractional digits."""
+    head, _, frac = value.rstrip("Z").partition(".")
+    moved = datetime.fromisoformat(head).replace(tzinfo=timezone.utc) + timedelta(seconds=seconds)
+    return moved.strftime("%Y-%m-%dT%H:%M:%S") + (f".{frac}" if frac else "") + "Z"
+
+
 def compact_trade(trade: Dict, value: float) -> Dict:
     """The fields kept per stored trade (Alpaca keys, plus value)."""
     compact = {
@@ -147,26 +154,34 @@ class TickerSession:
     """One ticker's cursor and largest qualifying trades for one session."""
 
     def __init__(self, covered_through: Optional[str] = None, trades: Optional[List[Dict]] = None,
-                 close: Optional[Dict] = None):
+                 closes: Optional[List[Dict]] = None, complete: bool = False):
         self.covered_through = covered_through
         self.trades = list(trades or [])
-        # Largest closing print read so far ({"p", "s", "t"}): the closing auction.
-        self.close = close
+        # Every closing print read ({"i", "x", "p", "s", "t"}; a handful per session).
+        # The largest is the closing auction; keeping all of them lets a cancel or
+        # correction of the auction print fall back to the next one.
+        self.closes = list(closes or [])
+        # Set only when the last page up to the window end was read (no page token left).
+        self.complete = complete
 
     def remove_trades(self, keys: Iterable[tuple]) -> None:
-        """Drop stored trades by (exchange, id), e.g. ones Alpaca later flags as canceled."""
+        """Drop stored trades and closing prints by (exchange, id): canceled or corrected rows."""
         drop = set(keys)
         if drop:
             self.trades = [t for t in self.trades if trade_key(t) not in drop]
+            self.closes = [c for c in self.closes if trade_key(c) not in drop]
 
     def note_closing_print(self, trade: Optional[Dict]) -> None:
-        """Keep the largest closing print; it is the listing market's auction."""
-        if trade and not is_invalidated(trade) and (self.close is None or (trade.get("s") or 0) > (self.close.get("s") or 0)):
-            self.close = {"p": trade.get("p"), "s": trade.get("s"), "t": trade.get("t")}
+        """Record a closing print (the largest one is the listing market's auction)."""
+        if trade and not is_invalidated(trade):
+            self.remove_trades([trade_key(trade)])
+            self.closes.append({k: trade.get(k) for k in ("i", "x", "p", "s", "t")})
 
     @property
     def closing_price(self) -> Optional[float]:
-        return self.close.get("p") if self.close else None
+        if not self.closes:
+            return None
+        return max(self.closes, key=lambda c: c.get("s") or 0).get("p")
 
     def add_trades(self, candidates: Iterable[Dict], keep: int) -> None:
         """Merge candidates, drop duplicates by trade id, keep the `keep` largest by value."""
@@ -181,7 +196,8 @@ class TickerSession:
         self.trades = heapq.nlargest(keep, merged.values(), key=lambda t: t.get("v", 0))
 
     def to_json(self) -> Dict:
-        return {"covered_through": self.covered_through, "close": self.close, "trades": self.trades}
+        return {"covered_through": self.covered_through, "complete": self.complete,
+                "closes": self.closes, "trades": self.trades}
 
 
 class SessionFile:
@@ -202,12 +218,7 @@ class SessionFile:
 
     def is_complete(self, symbols: Iterable[str]) -> bool:
         """Every symbol has been read through the end of the session window."""
-        end = self.window[1]
-        for symbol in symbols:
-            cursor = self.tickers.get(symbol, TickerSession()).covered_through
-            if cursor is None or parse_ts(cursor) < end:
-                return False
-        return True
+        return all(self.tickers.get(symbol, TickerSession()).complete for symbol in symbols)
 
     def to_json(self) -> Dict:
         start, end = self.window
@@ -221,7 +232,8 @@ class SessionFile:
     @classmethod
     def from_json(cls, data: Dict) -> "SessionFile":
         tickers = {
-            symbol: TickerSession(entry.get("covered_through"), entry.get("trades"), entry.get("close"))
+            symbol: TickerSession(entry.get("covered_through"), entry.get("trades"), entry.get("closes"),
+                                  bool(entry.get("complete")))
             for symbol, entry in (data.get("tickers") or {}).items()
         }
         return cls(date.fromisoformat(data["session_date"]), tickers)
@@ -267,11 +279,18 @@ def recent_sessions(trading_days: List[date], now: datetime, count: int) -> List
 
 
 def fetch_window(session: SessionFile, symbol: str, available_until: datetime) -> Optional[tuple]:
-    """The (start, end) still to read for a symbol, or None when it is caught up."""
+    """
+    The (start, end) still to read for a symbol, both inclusive as in Alpaca's API, or None
+    when the session is complete for it or nothing new is available yet.
+    """
     window_start, window_end = session.window
-    cursor = session.tickers.get(symbol, TickerSession()).covered_through
-    start = parse_ts(cursor) if cursor else window_start
+    ticker = session.tickers.get(symbol, TickerSession())
+    if ticker.complete:
+        return None
+    start = parse_ts(ticker.covered_through) if ticker.covered_through else window_start
     end = min(window_end, available_until)
-    if start >= end:
+    # start == end is still read when it is the window end: a failed page after a trade at
+    # exactly the end leaves the cursor there without completing the session.
+    if start > end or (start == end and end < window_end):
         return None
     return start, end
