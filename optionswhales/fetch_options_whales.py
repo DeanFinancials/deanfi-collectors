@@ -620,7 +620,7 @@ def generate_readme_section(config: Dict) -> Dict:
         },
         "tier_descriptions": config['interpretation']['tier_descriptions'],
         "dte_bucket_descriptions": config['interpretation']['dte_buckets'],
-        "update_schedule": "Weekdays at 23:00 UTC, after the close (6 PM EST / 7 PM EDT)"
+        "update_schedule": "Weekdays at 21:15 UTC, after the close (4:15 PM EST / 5:15 PM EDT)"
     }
 
 
