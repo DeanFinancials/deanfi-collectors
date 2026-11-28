@@ -20,6 +20,7 @@ Usage:
 """
 
 import os
+import re
 import sys
 import json
 import argparse
@@ -151,6 +152,7 @@ class AlpacaOptionsClient:
         self.trading_base_url = trading_base_url or self.TRADING_BASE_URL
         self.deadline = deadline
         self.request_count = 0
+        self.unqueryable_contracts: Dict[str, int] = {}
         self._count_lock = threading.Lock()
         self.headers = {
             'APCA-API-KEY-ID': api_key,
@@ -280,6 +282,10 @@ class AlpacaOptionsClient:
                         contracts[contract['symbol']] = contract
         return list(contracts.values())
     
+    def count_unqueryable(self, ticker: str, count: int) -> None:
+        with self._count_lock:
+            self.unqueryable_contracts[ticker] = self.unqueryable_contracts.get(ticker, 0) + count
+
     def get_option_trades(self, symbols: List[str], start: datetime, end: datetime) -> Dict:
         """
         Fetch every trade for up to 100 option contracts in [start, end].
@@ -384,6 +390,14 @@ def _may_have_traded(contract: Optional[Dict], snapshot: Optional[Dict], window_
     return snapshot is None and not close_date
 
 
+# Alpaca's option trades endpoint accepts only symbols whose root is 1-5 letters. Some
+# listed contracts (e.g. "1NVDA261218C00699000", where a leading digit marks a FLEX or
+# other non-standard series) come back from the contracts endpoint but are rejected by the
+# trades endpoint with HTTP 400, which fails the whole 100-symbol batch. They are never
+# sent, and the run counts them in metadata.unqueryable_contracts.
+TRADES_QUERYABLE_SYMBOL = re.compile(r"[A-Z]{1,5}[0-9]{6}[CP][0-9]{8}")
+
+
 def contract_terms(contract: Optional[Dict], symbol: str) -> Optional[Dict[str, Any]]:
     """
     Type, strike, expiration and multiplier for a contract.
@@ -482,8 +496,12 @@ def process_trades_for_ticker(client: AlpacaOptionsClient, ticker: str,
             quote = snap['latestQuote']
             chain_oi[symbol] = quote.get('bs', 0) + quote.get('as', 0)
     
-    # Fetch trades in batches
-    symbols = list(contracts)
+    # Fetch trades in batches; adjusted contracts can't be queried (see TRADES_QUERYABLE_SYMBOL)
+    symbols = [s for s in contracts if TRADES_QUERYABLE_SYMBOL.fullmatch(s)]
+    unqueryable = len(contracts) - len(symbols)
+    if unqueryable:
+        client.count_unqueryable(ticker, unqueryable)
+        print(f"  {ticker}: {unqueryable} contract(s) with symbols Alpaca's trades endpoint does not support, skipped")
     batch_size = min(config['rate_limiting']['options_batch_size'], 100)
     
     for i in range(0, len(symbols), batch_size):
@@ -593,7 +611,7 @@ def generate_readme_section(config: Dict) -> Dict:
         "methodology": {
             "lookback_days": config['collection']['lookback_trading_days'],
             "lookback_type": "Last completed NYSE sessions (a session counts once it has closed), from the first session's open to the last session's close",
-            "contract_universe": "All contracts listed for the ticker, including adjusted contracts and contracts that expired or were deactivated inside the lookback",
+            "contract_universe": "All contracts listed for the ticker, including contracts that expired or were deactivated inside the lookback, except symbols Alpaca's trades endpoint does not support (non-standard roots such as 1NVDA; counted in metadata.unqueryable_contracts)",
             "moneyness_filter": f"OTM only (more than {config['collection']['atm_threshold_pct']:g}% out of the money)",
             "threshold_approach": "Dynamic - starts at $100K minimum, steps up until <= 10 trades per ticker",
             "big_whale_definition": "Premium >= $250K",
@@ -1121,6 +1139,7 @@ def collect_options_whales(tickers: List[str], config: Dict,
         "sweeps_detected": len(sweeps),
         "incomplete_tickers": incomplete,
         "api_requests": client.request_count,
+        "unqueryable_contracts": dict(sorted(client.unqueryable_contracts.items())),
     }
     
     # Build JSON outputs

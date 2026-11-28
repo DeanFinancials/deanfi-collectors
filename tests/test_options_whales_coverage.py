@@ -203,6 +203,10 @@ def _contract(symbol, status, expiration, close_date, kind="call", strike="110",
 class _FakeClient:
     def __init__(self):
         self.trade_calls = []
+        self.unqueryable_contracts = {}
+
+    def count_unqueryable(self, ticker, count):
+        self.unqueryable_contracts[ticker] = self.unqueryable_contracts.get(ticker, 0) + count
 
     def get_stock_prices(self, symbols):
         return {}  # batch miss: each ticker fetches its own price
@@ -231,13 +235,15 @@ class _FakeClient:
     def get_option_trades(self, symbols, start, end):
         self.trade_calls.append((list(symbols), start, end))
         trade = {"s": 50, "p": 30.0, "t": "2026-11-20T15:00:00Z", "x": "C"}
-        return {
+        answers = {
             EXPIRED: [trade],
             ACTIVE: [{"s": 10, "p": 2.0, "t": "2026-11-27T17:00:00Z", "x": "C"}],  # $2K: below the floor
             UNKNOWN: [trade],
             DEACTIVATED: [trade],
             ADJUSTED: [trade],
         }
+        # Like the API, answer only for the symbols requested.
+        return {symbol: answers[symbol] for symbol in symbols if symbol in answers}
 
 
 def _config():
@@ -254,14 +260,24 @@ def test_contract_enumeration_covers_expired_deactivated_unknown_and_adjusted():
     otm = whales.process_trades_for_ticker(client, "XYZ", WINDOW_START, WINDOW_END, _config(), min_premium=100000)
 
     ((symbols, start, end),) = client.trade_calls
-    assert sorted(symbols) == sorted([EXPIRED, ACTIVE, UNKNOWN, DEACTIVATED, ADJUSTED])  # only DORMANT skipped
+    # DORMANT is skipped as inactive; ADJUSTED because the trades endpoint rejects non-OCC roots
+    assert sorted(symbols) == sorted([EXPIRED, ACTIVE, UNKNOWN, DEACTIVATED])
     assert (start, end) == (WINDOW_START, WINDOW_END)
     by_contract = {t["contract"]: t for t in otm}
-    assert set(by_contract) == {EXPIRED, UNKNOWN, DEACTIVATED, ADJUSTED}  # ACTIVE's $2K trade dropped in-worker
+    assert set(by_contract) == {EXPIRED, UNKNOWN, DEACTIVATED}  # ACTIVE's $2K trade dropped in-worker
+    assert client.unqueryable_contracts == {"XYZ": 1}  # ADJUSTED, counted for the published metadata
     assert by_contract[EXPIRED]["premium"] == 150000
     assert by_contract[EXPIRED]["dte"] == 0  # traded on its expiration day
     assert by_contract[UNKNOWN]["type"] == "PUT" and by_contract[UNKNOWN]["strike"] == 90
-    assert by_contract[ADJUSTED]["premium"] == 50 * 30.0 * 200  # contract multiplier, not a fixed 100
+
+
+def test_trades_query_only_sends_symbols_the_endpoint_accepts():
+    # Alpaca answered "invalid symbol: \"1NVDA261218C00699000\" does not match ^[A-Z]{1,5}..."
+    ok = whales.TRADES_QUERYABLE_SYMBOL.fullmatch
+    assert ok("NVDA261218C00699000") and ok("F261218P00010000")
+    assert not ok("1NVDA261218C00699000") and not ok(ADJUSTED)
+    assert not ok("NVDA261218C00699000\n")  # fullmatch: no trailing newline
+    assert not ok("NVDA261218C0069900\u0663")  # ASCII digits only
 
 
 def test_collect_uses_last_completed_sessions(monkeypatch):
@@ -277,6 +293,7 @@ def test_collect_uses_last_completed_sessions(monkeypatch):
     meta = summary["metadata"]
     assert (meta["lookback_start"], meta["lookback_end"]) == ("2026-11-20", "2026-11-27")
     assert meta["incomplete_tickers"] == []
+    assert meta["unqueryable_contracts"] == {"XYZ": 1}
     assert fake.trade_calls[0][1:] == (WINDOW_START, WINDOW_END)
 
 
