@@ -735,8 +735,40 @@ def _build_top_trades_by_ticker(trades: List[Dict], max_tickers: int = 10) -> Li
     return result
 
 
+def build_daily_premium(trades: List[Dict], session_dates: List[date]) -> List[Dict]:
+    """
+    Split whale call and put premium by session, oldest first.
+
+    Sums the same trades as overall_sentiment (every whale trade after the
+    per-ticker dynamic threshold), so the rows add up to call_premium_total and
+    put_premium_total. A trade's session is its timestamp's New York date. Every
+    lookback session gets a row, zeros when it had no trades. The trade window
+    runs from the first session's open to the last session's close, so each
+    trade falls on a session; a trade dated otherwise still gets its own row so
+    the totals hold. A trade without a parseable timezone-aware timestamp
+    (Alpaca always sends one) is left out, the only way the rows can fall short.
+    """
+    days = {d: {"call_premium": 0.0, "put_premium": 0.0, "trade_count": 0} for d in session_dates}
+    for trade in trades:
+        kind = trade.get('type')
+        if kind not in ('CALL', 'PUT'):
+            continue  # calculate_sentiment counts only calls and puts
+        try:
+            stamp = pd.Timestamp(trade.get('timestamp'))
+            if pd.isna(stamp):
+                continue  # '' and None parse to NaT without raising
+            trade_date = stamp.tz_convert('America/New_York').date()
+        except (ValueError, TypeError, pd.errors.OutOfBoundsDatetime):
+            continue
+        day = days.setdefault(trade_date, {"call_premium": 0.0, "put_premium": 0.0, "trade_count": 0})
+        day['call_premium' if kind == 'CALL' else 'put_premium'] += trade.get('premium', 0)
+        day['trade_count'] += 1
+    return [{"date": d.isoformat(), **days[d]} for d in sorted(days)]
+
+
 def build_summary_json(all_trades: Dict[str, List[Dict]], sweeps: List[Dict], 
-                       metadata: Dict, config: Dict) -> Dict:
+                       metadata: Dict, config: Dict,
+                       session_dates: Optional[List[date]] = None) -> Dict:
     """
     Build the summary JSON output.
     
@@ -745,6 +777,7 @@ def build_summary_json(all_trades: Dict[str, List[Dict]], sweeps: List[Dict],
         sweeps: List of detected sweeps
         metadata: Collection metadata
         config: Configuration dictionary
+        session_dates: Lookback session dates, oldest first (rows of daily_premium)
         
     Returns:
         Summary JSON dictionary
@@ -814,8 +847,15 @@ def build_summary_json(all_trades: Dict[str, List[Dict]], sweeps: List[Dict],
         max_tickers=10
     )
     
+    readme = generate_readme_section(config)
+    readme["field_descriptions"]["daily_premium"] = (
+        "One row per lookback session, oldest first ({date, call_premium, put_premium, trade_count}); "
+        "a trade's session is its New York date, sessions without whale trades show zeros, and the rows "
+        "sum to overall_sentiment's call_premium_total and put_premium_total (trades without a usable timestamp are skipped)"
+    )
+
     return {
-        "_README": generate_readme_section(config),
+        "_README": readme,
         "metadata": metadata,
         "overall_sentiment": {
             "direction": overall_sentiment['direction'],
@@ -827,6 +867,7 @@ def build_summary_json(all_trades: Dict[str, List[Dict]], sweeps: List[Dict],
             "total_whale_trades": len(flat_trades),
             "net_premium": overall_sentiment['net_premium']
         },
+        "daily_premium": build_daily_premium(flat_trades, list(session_dates or [])),
         "big_whale_sentiment": {
             "description": "Trades with premium >= $250K",
             "direction": big_whale_sentiment['direction'],
@@ -1143,7 +1184,8 @@ def collect_options_whales(tickers: List[str], config: Dict,
     }
     
     # Build JSON outputs
-    summary_json = build_summary_json(all_trades, sweeps, metadata, config)
+    summary_json = build_summary_json(all_trades, sweeps, metadata, config,
+                                      session_dates=[s.date for s in sessions])
     trades_json = build_trades_json(all_trades, ticker_thresholds, sweeps, metadata, config)
     
     return summary_json, trades_json

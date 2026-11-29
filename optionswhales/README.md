@@ -26,6 +26,7 @@ This collector scans the entire S&P 500 for significant options activity, identi
 ### `options_whale_summary.json`
 Aggregate summary data including:
 - Overall market sentiment (bullish/bearish/neutral)
+- `daily_premium`: one row per lookback session, oldest first, shaped `{"date": "YYYY-MM-DD", "call_premium": float, "put_premium": float, "trade_count": int}`. It splits the same whale trades as `overall_sentiment` by the trade's New York date, so the rows sum to `call_premium_total` and `put_premium_total` (up to float rounding), except that a trade without a timezone-aware timestamp is left out. A session with no whale trades shows zeros.
 - Sector-by-sector breakdown with detailed metrics
 - DTE (days to expiration) distribution
 - Sweeps summary
