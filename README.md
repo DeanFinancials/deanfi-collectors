@@ -8,8 +8,8 @@ Python data collectors, run on GitHub Actions, that fetch market, economic, earn
 
 - **Intraday market data** every 15 minutes on weekdays, 8:00am–5:00pm ET, plus post-close runs: advance/decline breadth, major and sector indexes, mean reversion, implied volatility (Yahoo Finance).
 - **Economy** twice each weekday: growth, inflation, labor, money markets, consumer credit, housing (FRED).
-- **Nightly**: analyst trends, earnings calendar and surprises (Finnhub), S&P 100/500 revenue and EPS growth (SEC EDGAR).
-- **Daily**: ETF fund flows, market news and ranked market catalysts, support/resistance levels, options whale trades (Alpaca).
+- **Nightly**: analyst trends, earnings calendar and surprises (Finnhub).
+- **Daily**: ETF fund flows, market news and ranked market catalysts, support/resistance levels, options whale trades (Alpaca), S&P 100/500 revenue and EPS growth (SEC EDGAR).
 - **Hourly on weekdays, plus evening runs**: stock whale trades (Alpaca).
 - **Weekly**: education facts (Treasury, BLS, FRED, BEA).
 - **Twice weekly**: search topics (Google Search Console).

@@ -66,7 +66,7 @@ Both output files use the same format:
     "metrics_explained": { ... }
   },
   "metadata": {
-    "generated_at": "2025-12-08T04:15:00Z",
+    "generated_at": "2025-12-08T21:40:00Z",
     "data_sources": "SEC EDGAR + yfinance + Alpha Vantage + Finnhub",
     "ticker_count": 500,
     "successful_extractions": 490,
@@ -78,7 +78,7 @@ Both output files use the same format:
       "sector": "Information Technology",
       "cik": "0000320193",
       "company_name": "Apple Inc.",
-      "extracted_at": "2025-12-08T04:15:00Z",
+      "extracted_at": "2025-12-08T21:40:00Z",
       "annual_values": {
         "2024": {"revenue": 391035000000, "eps": 6.08},
         "2023": {"revenue": 383285000000, "eps": 6.13},

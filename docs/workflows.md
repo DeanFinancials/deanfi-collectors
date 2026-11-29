@@ -16,7 +16,7 @@ Cron is UTC. ET equivalents drift by an hour with daylight saving time unless no
 | `analyst-trends.yml` | `0 2 * * 2-6`, `0 3 * * 2-6` | weeknights 10pm ET (DST-gated) | 5 gate + 15 | analyst-trends |
 | `earnings-calendar.yml` | `45 3 * * 2-6` | 10:45pm EST / 11:45pm EDT weeknights | 15 gate + 20 | earnings-calendar |
 | `earnings-surprises.yml` | `5 4 * * 2-6` | 11:05pm EST / 12:05am EDT weeknights | 15 gate + 20 | earnings-surprises |
-| `sp-growth.yml` | `15 4 * * 2-6` | weeknights | 30 | sp100growth, sp500growth |
+| `sp-growth.yml` | `40 21 * * 1-5` | weekdays after the close (4:40pm EST / 5:40pm EDT) | 30 | sp100growth, sp500growth |
 | `options-whales.yml` | `15 21 * * 1-5` | weekdays after the close (4:15pm EST / 5:15pm EDT); the collect job queues behind any stock-whales scan | 15 gate + 90 collect + 5 publish | options-whales |
 | `stock-whales.yml` | `20 13-22 * * 1-5`, `30 1 * * 2-6` | hourly, 8:20am–5:20pm EST / 9:20am–6:20pm EDT, plus 8:30pm EST / 9:30pm EDT | 40 collect + 5 publish | stock-whales (summary, trades, `sessions/` store) |
 | `support-resistence.yml` | `0 9 * * 1-5`, `0 10 * * 1-5` | weekdays 5am ET (DST-gated) | 5 gate + 15 | supportresistence |

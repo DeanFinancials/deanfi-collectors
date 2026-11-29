@@ -2,12 +2,12 @@ name: S&P Growth Collection
 
 on:
   schedule:
-    # Weeknights at 11:15pm Eastern (04:15 UTC Tue-Sat) - 15 minutes after analyst-trends/earnings
-    # GitHub Actions cron uses UTC; 04:15 UTC maps to:
-    #   • 11:15pm EST (standard time roughly Nov–Mar)
-    #   • 12:15am EDT (daylight saving time roughly Mar–Nov)
-    # This ensures we run after the 04:00 UTC jobs (analyst-trends, earnings) with a 15-minute buffer
-    - cron: '15 4 * * 2-6'
+    # Weekday evenings after the US close: 21:40 UTC Mon-Fri = 4:40pm EST / 5:40pm EDT.
+    # GitHub starts scheduled runs hours late (see docs/workflows.md); this slot leaves
+    # over 17 hours before the website freshness probe's 15:00 UTC due time the next day.
+    # The collector reads filed fundamentals (SEC EDGAR plus fallbacks), not session prices,
+    # so it has no session-date logic.
+    - cron: '40 21 * * 1-5'
   workflow_dispatch:
     inputs:
       universe:
