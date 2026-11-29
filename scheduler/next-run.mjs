@@ -33,9 +33,9 @@ export function isCollectionWindow(date) {
 export function handoffPlan(now, current, runs) {
   const created = new Date(current.created_at);
   if (!Number.isFinite(created.getTime())) throw new Error('Invalid current run timestamp');
-  if (runs.some((run) => String(run.id) !== String(current.id)
-    && (Date.parse(run.created_at) > created.getTime()
-      || (run.created_at === current.created_at && Number(run.id) > Number(current.id))))) {
+  // Run IDs follow creation order in practice (observed, not documented by
+  // GitHub); API timestamps can be wrong.
+  if (runs.some((run) => Number(run.id) > Number(current.id))) {
     return { status: 'newer-run-owns-handoff' };
   }
   const due = new Date(Math.max(now.getTime(), Math.min(
@@ -89,7 +89,7 @@ export async function scheduleNext(env, {
   }
   const current = await get(`/actions/runs/${env.GITHUB_RUN_ID}`);
   async function inspect() {
-    const data = await get(`/actions/workflows/${WORKFLOW}/runs?branch=main&per_page=30`);
+    const data = await get(`/actions/workflows/${WORKFLOW}/runs?branch=main&per_page=100`);
     if (!Array.isArray(data.workflow_runs)) throw new Error('Invalid workflow runs response');
     return handoffPlan(now(), current, data.workflow_runs);
   }

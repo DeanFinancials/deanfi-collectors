@@ -281,15 +281,11 @@ jobs:
         run: |
           set -uo pipefail
           workflow=market-data-intraday.yml
-          created=''
           for delay in 0 20 40 60 90 120; do
             sleep "$delay"
-            if [[ -z "$created" ]]; then
-              created=$(gh api "repos/$GH_REPO/actions/runs/$RUN_ID" --jq .created_at) || { created=''; continue; }
-            fi
             # Same rule as handoffPlan in scheduler/next-run.mjs.
-            newer=$(gh api "repos/$GH_REPO/actions/workflows/$workflow/runs?branch=main&per_page=30" \
-              --jq "[.workflow_runs[] | select(.id != $RUN_ID and (.created_at > \"$created\" or (.created_at == \"$created\" and .id > $RUN_ID)))] | length") || continue
+            newer=$(gh api "repos/$GH_REPO/actions/workflows/$workflow/runs?branch=main&per_page=100" \
+              --jq "[.workflow_runs[] | select(.id > $RUN_ID)] | length") || continue
             if (( newer > 0 )); then
               echo "A newer run owns the chain; nothing to rescue."
               exit 0

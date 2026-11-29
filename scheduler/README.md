@@ -19,7 +19,9 @@ cron event. No external scheduler or additional secret is required.
   waits at most 13 minutes to fit the ubuntu-slim runner's 15-minute job limit.
   Quick skipped collections may therefore hand off slightly sooner.
 - A newer cron, push, manual, or handoff run takes ownership. The timer checks
-  again immediately before dispatch to suppress overlapping chains.
+  again immediately before dispatch to suppress overlapping chains. A run is
+  newer when its run ID is higher: run IDs follow creation order in practice
+  (observed, not documented by GitHub), while API timestamps can be wrong.
 - Collection and timers have separate concurrency groups. Waiting never holds
   the shared deanfi-data repository write lock. A recent-publication guard skips
   collection when all four intraday sections were updated within ten minutes.

@@ -25,10 +25,24 @@ test('a newer run takes ownership even when its collector is still queued', () =
   assert.equal(handoffPlan(at(3), current, [newer, current]).status, 'newer-run-owns-handoff');
 });
 
-test('ties use run ID and older runs do not block handoff', () => {
+test('a higher run ID owns the handoff whatever its created_at', () => {
   assert.equal(handoffPlan(at(3), current, [{ ...current, id: 101 }]).status,
     'newer-run-owns-handoff');
+  assert.equal(handoffPlan(at(3), current, [{ id: 101, created_at: at(-60).toISOString() }]).status,
+    'newer-run-owns-handoff');
   assert.equal(handoffPlan(at(3), current, [{ ...current, id: 99 }]).status, 'schedule');
+  assert.equal(handoffPlan(at(3), current, [{ id: 99, created_at: at(2).toISOString() }]).status,
+    'schedule');
+});
+
+test('runs with timestamps shifted an hour ahead at the DST boundary do not own the handoff', () => {
+  const run = { id: 41292133626, created_at: '2026-11-01T09:12:56Z' };
+  const shifted = [[41287374475, '09:05:35'], [41288343512, '09:18:59'],
+    [41289281067, '09:32:20'], [41290225519, '09:46:03'], [41291131641, '09:59:34']]
+    .map(([id, time]) => ({ id, created_at: `2026-11-01T${time}Z` }));
+  for (const now of ['2026-11-01T09:13:10Z', '2026-11-01T10:30:00Z']) {
+    assert.equal(handoffPlan(new Date(now), run, [...shifted, run]).status, 'schedule', now);
+  }
 });
 
 test('collection respects weekends, daylight saving, and 8 AM to 5 PM boundaries', () => {
