@@ -18,7 +18,7 @@ deanfi-collectors (this repo)
 - The R2 sync is a second failure point. If the website shows stale data but collectors succeeded, check the sync-to-r2.yml run history in `deanfi-data`.
 - The website reads `https://r2.deanfi.com/data_freshness.json`, which the workflows here update (see Freshness below).
 - Worst-case latency from collection to a user seeing data is roughly 20 minutes: the 15-minute intraday cadence, about a minute of R2 sync, and the website's 5-minute client cache.
-- `daily-news.yml` dispatches the deanfi-data workflow combine-daily-snapshots.yml after scheduled runs and manual runs with `dispatch_combine` set, which builds the Market Pulse input (see `docs/context.md`). That workflow's own cron is the fallback.
+- `daily-news.yml` dispatches the deanfi-data workflow combine-daily-snapshots.yml, which builds the Market Pulse input (see `docs/context.md`): after dispatched runs with `dispatch_combine` set, and after scheduled runs unless that session's input is already built. Evening timing and fallbacks are in `docs/workflows.md` (Evening chain).
 
 ## Workflow anatomy
 
@@ -53,7 +53,7 @@ concurrency:
   cancel-in-progress: false
 ```
 
-This serialises pushes. `queue: max` keeps every pending run queued; without it GitHub keeps only one pending run and cancels older ones. Because a hung job blocks the whole queue, every job sets `timeout-minutes` (see `docs/workflows.md`). Jobs that do not push (the intraday `schedule-next` timer, the options- and stock-whales collect jobs, `ci.yml`) use their own groups so they never hold the lock. The options- and stock-whales collect jobs share `alpaca-api`, because both use one Alpaca account's 200 requests/minute limit, so they queue instead of running at once. The `dst-gate` jobs take no lock.
+This serialises pushes. `queue: max` keeps pending runs queued, up to GitHub's cap of 100 pending runs per group; without it GitHub keeps only one pending run and cancels older ones. Because a hung job blocks the whole queue, every job sets `timeout-minutes` (see `docs/workflows.md`). Jobs that do not push (the intraday `schedule-next` timer, the options- and stock-whales collect jobs, `ci.yml`) use their own groups so they never hold the lock. The options- and stock-whales collect jobs share `alpaca-api`, because both use one Alpaca account's 200 requests/minute limit, so they queue instead of running at once. The `dst-gate` jobs and daily-news's `resolve-market-date` job take no lock.
 
 ## Intraday scheduling
 

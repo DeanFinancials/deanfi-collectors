@@ -2,12 +2,11 @@ name: ETF Fund Flows (Daily)
 
 on:
   schedule:
-  # ETFIQ rebuilds its flow files nightly at an undocumented hour. deanfi-data's
-  # combine runs after daily-news, which GitHub has been starting hours after
-  # its 22:30 UTC cron (03:18-06:10 UTC in late Nov 2026): the 01:00 run lands
-  # before it and the 03:30 run usually does. The daily 03:30 run also catches
-  # weekend and late editions. A run whose edition is not newer than the published one writes
-  # nothing, so extra runs are harmless.
+  # ETFIQ rebuilds its flow files nightly at an undocumented hour. The deanfi-actions-backstop
+  # Worker also dispatches a full run at 20:00 ET on trading days, before daily-news
+  # starts deanfi-data's combine; these crons are fallbacks. The daily 03:30 run also
+  # catches weekend and late editions. A run whose edition is not newer than the
+  # published one writes nothing, so extra runs are harmless.
   - cron: '0 1 * * 2-6'
   - cron: '30 3 * * *'
   workflow_dispatch:

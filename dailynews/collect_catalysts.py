@@ -14,6 +14,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import sys
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Callable, List
@@ -22,6 +23,9 @@ from urllib.parse import urlsplit, urlunsplit, parse_qsl, urlencode
 import build_catalysts
 import finnhub_candidates
 import rss_candidates
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))  # for shared/
+from shared.market_sessions import is_last_session_of_week  # noqa: E402
 
 
 SOURCE_TIER_ORDER = {"official": 3, "premium": 2, "standard": 1}
@@ -139,11 +143,11 @@ def _detect_weekly_mode(market_date: str | None) -> bool:
     if not market_date:
         return False
     try:
-        d = datetime.fromisoformat(market_date)
+        d = datetime.fromisoformat(market_date).date()
     except ValueError:
         return False
-    # Monday is 0, Friday is 4.
-    return d.weekday() == 4
+    # The week's last NYSE session: Friday, or Thursday when Friday is a holiday.
+    return is_last_session_of_week(d)
 
 
 def main() -> None:  # pragma: no cover - CLI entry point

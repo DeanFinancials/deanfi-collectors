@@ -4,14 +4,15 @@ Update rolling daily-news lookback files in the deanfi-data working tree.
 This is designed to run inside the `daily-news.yml` workflow after the point-in-time
 news snapshots are generated.
 
-It keeps one entry per ET calendar date and retains only the most recent N dates.
+It keeps one entry per market date (the workflow passes the session date; ET today
+by default) and retains only the most recent N dates.
 """
 
 from __future__ import annotations
 
 import argparse
 import json
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
@@ -27,7 +28,12 @@ def parse_args() -> argparse.Namespace:
         "--lookback-days",
         type=int,
         default=7,
-        help="How many ET dates to retain (default: 7)",
+        help="How many market dates to retain (default: 7)",
+    )
+    parser.add_argument(
+        "--market-date",
+        type=date.fromisoformat,
+        help="NYSE session date (YYYY-MM-DD) to file this run under (default: today in New York)",
     )
     return parser.parse_args()
 
@@ -86,7 +92,7 @@ def main() -> None:
     data_repo_path = Path(args.data_repo_path)
     lookback_days = int(args.lookback_days)
 
-    et_today = datetime.now(ZoneInfo("America/New_York")).date().isoformat()
+    et_today = (args.market_date or datetime.now(ZoneInfo("America/New_York")).date()).isoformat()
     generated_at = datetime.now(timezone.utc).isoformat()
 
     # Inputs from collectors working tree

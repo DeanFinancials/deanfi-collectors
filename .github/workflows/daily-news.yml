@@ -1,4 +1,7 @@
 name: Daily News Collection
+# The deanfi-actions-backstop Worker finds tonight's run by this title
+# ("Daily News <date> (combine)"), so keep the format.
+run-name: Daily News ${{ inputs.market_date || 'auto' }}${{ inputs.dispatch_combine && ' (combine)' || '' }}
 
 on:
   workflow_dispatch:
@@ -12,9 +15,18 @@ on:
         type: boolean
         required: false
         default: false
+      market_date:
+        description: "NYSE session to label (YYYY-MM-DD); must be the last completed session. Empty resolves it."
+        type: string
+        required: false
+        default: ""
   schedule:
-    # Safely after the US market close in both EDT and EST.
-    - cron: '30 22 * * 1-5'
+    # Late fallback only: the deanfi-actions-backstop Worker (deanfi-workers) dispatches
+    # this run with dispatch_combine and market_date from 21:00 ET on NYSE trading days.
+    # 04:35 UTC (23:35 EST / 00:35 EDT) starts after earnings-surprises' 04:05 UTC cron;
+    # scheduled runs label the last completed session, so a start after midnight ET
+    # is safe, and a holiday night skips.
+    - cron: '35 4 * * 2-6'
 
 env:
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: "true"
@@ -28,9 +40,44 @@ permissions:
   contents: read
 
 jobs:
+  # Outside the deanfi-data-repo queue: resolves the session (shared/market_sessions.py)
+  # and lets a scheduled run on a holiday night skip without collecting.
+  resolve-market-date:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      market_date: ${{ steps.resolve.outputs.value }}
+      skip: ${{ steps.resolve.outputs.skip }}
+    steps:
+      - name: Checkout collectors repo
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
+        with:
+          python-version: '3.11'
+          cache: 'pip'
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Resolve market date (ET)
+        id: resolve
+        env:
+          REQUESTED_MARKET_DATE: ${{ inputs.market_date }}
+        run: |
+          python3 -m shared.market_sessions --event "$GITHUB_EVENT_NAME" \
+            --requested "$REQUESTED_MARKET_DATE" --output "$GITHUB_OUTPUT"
+
   fetch-and-publish:
+    needs: resolve-market-date
+    if: needs.resolve-market-date.outputs.skip != 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    env:
+      MARKET_DATE: ${{ needs.resolve-market-date.outputs.market_date }}
 
     # Queue all data collectors to prevent git conflicts when writing to deanfi-data repo
     concurrency:
@@ -59,14 +106,6 @@ jobs:
         run: |
           pip install -r requirements.txt
 
-      - name: Resolve market date (ET)
-        id: market_date
-        run: |
-          # Use America/New_York date so weekend triggers (rare) still resolve cleanly.
-          MARKET_DATE=$(TZ=America/New_York date +%Y-%m-%d)
-          echo "value=$MARKET_DATE" >> "$GITHUB_OUTPUT"
-          echo "Resolved market_date: $MARKET_DATE"
-
       - name: Fetch top news
         run: |
           cd dailynews
@@ -87,7 +126,8 @@ jobs:
 
       - name: Update daily-news lookback files
         run: |
-          python dailynews/update_news_lookback.py --data-repo-path data-cache --lookback-days 7
+          python dailynews/update_news_lookback.py --data-repo-path data-cache --lookback-days 7 \
+            --market-date "$MARKET_DATE"
 
       - name: Build market_catalysts.json
         run: |
@@ -95,7 +135,7 @@ jobs:
             --top-news data-cache/daily-news/top_news.json \
             --sector-news data-cache/daily-news/sector_news.json \
             --output data-cache/daily-news/market_catalysts.json \
-            --market-date "${{ steps.market_date.outputs.value }}"
+            --market-date "$MARKET_DATE"
           echo "market_catalysts.json built"
 
       - name: Update metadata
@@ -122,18 +162,25 @@ jobs:
             echo "Data pushed to deanfi-data repository"
           fi
 
-      # Combine's own cron is late by hours and has started only 9-13 minutes after
-      # this job, so start it as soon as the catalysts are pushed. Scheduled runs, plus
-      # manual runs that opt in with dispatch_combine: a manual mid-day run must not
-      # produce a Market Pulse input for a session that has not closed. Combine's cron
-      # stays as a fallback. DATA_REPO_TOKEN needs Actions: Read and write on
-      # deanfi-data for this.
+      # Start combine as soon as the catalysts are pushed. Dispatched runs only with
+      # dispatch_combine (the Worker sets it), because a manual mid-day run must not
+      # produce a Market Pulse input for a session that has not closed. The scheduled
+      # fallback skips when deanfi-data already holds a valid Market Pulse input for
+      # this session (the Worker chain built it). Combine's later cron stays as a
+      # fallback. DATA_REPO_TOKEN needs Actions: Read and write on deanfi-data for this.
       - name: Trigger combine-daily-snapshots
         if: github.event_name == 'schedule' || inputs.dispatch_combine
         continue-on-error: true
         env:
           GH_TOKEN: ${{ secrets.DATA_REPO_TOKEN }}
         run: |
+          if [ "$GITHUB_EVENT_NAME" = "schedule" ]; then
+            git -C data-cache pull --quiet --rebase origin main || echo "::warning::Could not refresh deanfi-data; checking the checked-out copy."
+            if python3 scripts/market_pulse_built.py --data-repo data-cache --market-date "$MARKET_DATE"; then
+              echo "::notice title=Combine not dispatched::deanfi-data already has a valid Market Pulse input for $MARKET_DATE."
+              exit 0
+            fi
+          fi
           if gh workflow run combine-daily-snapshots.yml --repo "$DATA_REPO" --ref main; then
             echo "Dispatched $DATA_REPO combine-daily-snapshots.yml" | tee -a "$GITHUB_STEP_SUMMARY"
           else

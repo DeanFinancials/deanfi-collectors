@@ -7,7 +7,8 @@ This module provides functions to interact with Finnhub's news endpoints:
 """
 import requests
 import time
-from datetime import datetime, timedelta
+import os
+from datetime import date, datetime, timedelta
 from typing import List, Dict, Optional
 import sys
 from pathlib import Path
@@ -221,20 +222,24 @@ def normalize_ticker(ticker: str) -> str:
     return normalized
 
 
-def get_date_range(days_back: int = 2) -> tuple[str, str]:
+def get_date_range(days_back: int = 2, market_date: Optional[str] = None) -> tuple[str, str]:
     """
-    Get date range for news query.
-    
+    Get date range for news query, ending on the market date.
+
     Args:
         days_back: Number of days to look back (default: 2)
-        
+        market_date: Session date (YYYY-MM-DD). Defaults to the MARKET_DATE
+            environment variable (daily-news.yml sets it), else today, so a run
+            that starts after midnight ET still queries the session it covers.
+
     Returns:
         Tuple of (from_date, to_date) in YYYY-MM-DD format
     """
-    today = datetime.now()
-    from_date = (today - timedelta(days=days_back)).strftime('%Y-%m-%d')
-    to_date = today.strftime('%Y-%m-%d')
-    
+    market_date = market_date or os.environ.get('MARKET_DATE', '').strip()
+    end = date.fromisoformat(market_date) if market_date else datetime.now().date()
+    from_date = (end - timedelta(days=days_back)).strftime('%Y-%m-%d')
+    to_date = end.strftime('%Y-%m-%d')
+
     return from_date, to_date
 
 

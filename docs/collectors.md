@@ -35,7 +35,7 @@ Collector READMEs with dataset detail: `consumercredit/README.md`, `etffundflows
 | `spx_universe.py` | S&P 500 constituents: Wikipedia first, then `Schwab-Tickers-Combined-Final.csv` (rows whose `Index` contains `S&P 500`), then a GitHub dataset, then a hardcoded list. The single source of truth; no collector-local copies. |
 | `sp100_universe.py` | S&P 100 constituents. |
 | `sector_mapping.py`, `ticker_metadata.py`, `ticker_utils.py` | GICS sector and company name lookup: the live Wikipedia constituents table first (fetched once per run; `DEANFI_SKIP_LIVE_CONSTITUENTS` turns it off), then the Schwab CSV (`Sector`, `Description`), then, for sectors, the hardcoded map. Ticker normalisation (`BRK-B` ↔ `BRK.B`). |
-| `market_sessions.py` | `last_completed_sessions(n, now_utc)`: the last n NYSE sessions whose close has passed, with open and close in UTC (pandas_market_calendars, so holidays and early closes count). Used by `optionswhales/` for its lookback window. |
+| `market_sessions.py` | `last_completed_sessions(n, now_utc)`: the last n NYSE sessions whose close has passed, with open and close in UTC (pandas_market_calendars, so holidays and early closes count). Used by `optionswhales/` for its lookback window. `resolve_news_run(event, requested, now_utc)` (CLI: `python3 -m shared.market_sessions --event ...`) gives `daily-news.yml` its market date; `is_last_session_of_week(day)` sets the catalysts' weekly mode. |
 | `redact.py` | `redact_secrets`: strips `api_key`/`apikey`/`token` values from text before it is printed or logged. |
 | `fred_client.py`, `economy_indicators.py`, `economy_compute.py`, `economy_io.py` | FRED client, indicator definitions, percentile grading and JSON I/O for the economy collectors. |
 

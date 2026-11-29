@@ -51,7 +51,12 @@ SECTOR_TO_ETF = {
 }
 
 
-def fetch_sector_news(config: dict, max_per_sector: int = 9, max_per_ticker: int = 3) -> dict:
+def fetch_sector_news(
+    config: dict,
+    max_per_sector: int = 9,
+    max_per_ticker: int = 3,
+    date_range: tuple[str, str] | None = None,
+) -> dict:
     """
     Fetch news for top stocks and group by sector.
     
@@ -59,7 +64,8 @@ def fetch_sector_news(config: dict, max_per_sector: int = 9, max_per_ticker: int
         config: Configuration dictionary
         max_per_sector: Maximum articles per sector (default: 9)
         max_per_ticker: Maximum articles per ticker (default: 3)
-        
+        date_range: (from, to) query dates; default ends on MARKET_DATE or today
+
     Returns:
         Dictionary mapping sector -> list of ranked articles
     """
@@ -74,8 +80,7 @@ def fetch_sector_news(config: dict, max_per_sector: int = 9, max_per_ticker: int
     client = FinnhubClient(api_key=api_key)
     
     # Get date range
-    lookback_days = config['news']['lookback_days']
-    from_date, to_date = get_date_range(lookback_days)
+    from_date, to_date = date_range or get_date_range(config['news']['lookback_days'])
     
     # Flatten ticker list
     all_tickers = []
@@ -161,9 +166,9 @@ def fetch_sector_news(config: dict, max_per_sector: int = 9, max_per_ticker: int
     return sector_articles
 
 
-def format_output(sector_news: dict, config: dict) -> dict:
+def format_output(sector_news: dict, config: dict, date_range: tuple[str, str] | None = None) -> dict:
     """Format sector news data for JSON output."""
-    from_date, to_date = get_date_range(config['news']['lookback_days'])
+    from_date, to_date = date_range or get_date_range(config['news']['lookback_days'])
     
     # Calculate total and count by source
     total_articles = sum(len(articles) for articles in sector_news.values())
@@ -238,11 +243,14 @@ def main():
     print("="*70)
     print()
     
+    # One date range for the query and the metadata (ends on MARKET_DATE when set)
+    date_range = get_date_range(config['news']['lookback_days'])
+
     # Fetch and rank sector news
-    sector_news = fetch_sector_news(config, max_per_sector=9, max_per_ticker=3)
-    
+    sector_news = fetch_sector_news(config, max_per_sector=9, max_per_ticker=3, date_range=date_range)
+
     # Format output
-    output_data = format_output(sector_news, config)
+    output_data = format_output(sector_news, config, date_range)
     
     # Save to dailynews directory
     output_file = Path(__file__).parent / 'sector_news.json'
