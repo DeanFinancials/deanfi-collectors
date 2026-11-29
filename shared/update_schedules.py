@@ -8,13 +8,14 @@ these strings against the workflows; it cannot check the Worker times.
 """
 
 # market-data-intraday.yml (15-minute chain, scripts/check_market_collection.py
-# window) plus market-data-close.yml (Worker 17:05 ET, and its 21:20 UTC backup cron, which
-# skips when a run already covered the session: scripts/schedule_gate.py).
+# window) plus market-data-close.yml (Worker 17:05 ET, and its 21:20 and 03:45 UTC backup
+# crons, which skip when a run already covered the session: scripts/schedule_gate.py; the
+# 03:45 one lands after the ~20:00-21:30 ET hours when Yahoo's daily bar has no close).
 # Used by the major-indexes, meanreversion and implied-volatility writers.
 MARKET_DATA = (
     "Every 15 minutes on weekdays, 8:00am-5:00pm ET, plus post-close runs: "
-    "~5:05pm ET on NYSE trading days, and a backup cron Mon-Fri at 4:20pm EST / 5:20pm EDT "
-    "that skips when that session's run already succeeded"
+    "~5:05pm ET on NYSE trading days, and backup crons Mon-Fri at 4:20pm EST / 5:20pm EDT "
+    "and Mon-Fri at 10:45pm EST / 11:45pm EDT that skip when that session's run already succeeded"
 )
 
 # earnings-calendar.yml: Worker 20:00 ET on trading days, plus its 03:45 UTC backup cron

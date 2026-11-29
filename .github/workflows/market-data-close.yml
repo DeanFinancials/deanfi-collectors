@@ -3,6 +3,10 @@ name: Market Data Close (Daily Safety Net)
 on:
   schedule:
     - cron: '20 21 * * 1-5'  # 5:20pm EDT / 4:20pm EST, safely after the US close year-round
+    # Second backup, due 10:45pm EST / 11:45pm EDT on the session day. GitHub starts crons
+    # hours late, and from about 20:00 to 21:30 ET Yahoo's daily bar has no close, so a
+    # late 21:20 run often lands where the breadth guard must fail; this one lands after it.
+    - cron: '45 3 * * 2-6'
   workflow_dispatch:
   # Verify changes to the safety net and its breadth data quality guard immediately.
   # Main only: other branches (e.g. Dependabot) get no secrets, so the publish step would fail.
@@ -67,6 +71,7 @@ jobs:
         run: >-
           python3 scripts/schedule_gate.py --workflow market-data-close.yml
           --cron '20 21 * * 1-5'
+          --cron '45 3 * * 2-6'
           --after 17:00
 
   fetch-and-publish:

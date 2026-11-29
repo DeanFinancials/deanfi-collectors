@@ -57,7 +57,7 @@ def test_et_maps_after_midnight_utc_to_previous_evening():
 
 
 @pytest.mark.parametrize('workflow, expected, text', [
-    ('market-data-close.yml', {'20 21 * * 1-5'}, update_schedules.MARKET_DATA),
+    ('market-data-close.yml', {'20 21 * * 1-5', '45 3 * * 2-6'}, update_schedules.MARKET_DATA),
     ('earnings-calendar.yml', {'45 3 * * 2-6'}, update_schedules.EARNINGS_CALENDAR),
     ('options-whales.yml', {'15 21 * * 1-5'}, update_schedules.OPTIONS_WHALES),
     ('stock-whales.yml', {'20 13-22 * * 1-5', '30 1 * * 2-6'}, update_schedules.STOCK_WHALES),

@@ -27,7 +27,7 @@ OWN_ID = 1000
 
 # workflow -> (gated crons, --after, collect job). Other crons are not gated.
 GATED = {
-    "market-data-close.yml": (["20 21 * * 1-5"], "17:00", "fetch-and-publish"),
+    "market-data-close.yml": (["20 21 * * 1-5", "45 3 * * 2-6"], "17:00", "fetch-and-publish"),
     "options-whales.yml": (["15 21 * * 1-5"], "17:00", "fetch-options-whales"),
     "etf-fund-flows.yml": (["0 1 * * 2-6"], "19:55", "fetch-and-publish"),
     "earnings-calendar.yml": (["45 3 * * 2-6"], "19:55", "fetch-and-publish"),
@@ -48,7 +48,7 @@ def _decide(runs, now, schedule="20 21 * * 1-5", after="17:00", event="schedule"
         calls.append(boundary)
         return runs(len(calls)) if callable(runs) else runs
 
-    decision = gate.decide(event, schedule, ["20 21 * * 1-5", "0 1 * * 2-6", "5 4 * * 2-6"], after,
+    decision = gate.decide(event, schedule, ["20 21 * * 1-5", "0 1 * * 2-6", "5 4 * * 2-6", "45 3 * * 2-6"], after,
                            OWN_ID, list_runs, now=kw.pop("clock", lambda: now),
                            sleep=kw.pop("sleep", lambda s: None), **kw)
     return decision, calls
@@ -145,6 +145,38 @@ def test_weekend_cron_runs_as_before():
     # A Sunday 01:00 UTC fire (Sat evening ET) follows no new session.
     now = datetime(2026, 11, 29, 9, 0, tzinfo=UTC)
     assert _decide([], now, schedule="0 1 * * 2-6", after="19:55")[0].run is True
+
+
+@pytest.mark.parametrize("now,session_boundary", [
+    # Mon 2026-11-23 session (EST), cron due Tue 03:45 UTC, started ~6h late.
+    (datetime(2026, 11, 24, 9, 50, tzinfo=UTC), datetime(2026, 11, 23, 22, 0, tzinfo=UTC)),
+    # Mon 2026-07-13 session (EDT), cron due Tue 03:45 UTC = 23:45 EDT Monday.
+    (datetime(2026, 7, 14, 11, 0, tzinfo=UTC), datetime(2026, 7, 13, 21, 0, tzinfo=UTC)),
+    # Fri 2026-11-20 session (EST): the Saturday 03:45 UTC fire backs up Friday.
+    (datetime(2026, 11, 21, 8, 0, tzinfo=UTC), datetime(2026, 11, 20, 22, 0, tzinfo=UTC)),
+    # Fri 2026-07-17 session (EDT): Saturday 03:45 UTC = 23:45 EDT Friday.
+    (datetime(2026, 7, 18, 8, 0, tzinfo=UTC), datetime(2026, 7, 17, 21, 0, tzinfo=UTC)),
+    # Fri 2026-11-27 early close (13:00 EST): Saturday's fire still backs up Friday.
+    (datetime(2026, 11, 28, 8, 0, tzinfo=UTC), datetime(2026, 11, 27, 22, 0, tzinfo=UTC)),
+    # Started after Tuesday's open (10:00 EST) or just before its close: still Monday's.
+    (datetime(2026, 11, 24, 15, 0, tzinfo=UTC), datetime(2026, 11, 23, 22, 0, tzinfo=UTC)),
+    (datetime(2026, 11, 24, 20, 59, tzinfo=UTC), datetime(2026, 11, 23, 22, 0, tzinfo=UTC)),
+], ids=["mon-est", "mon-edt", "fri-est", "fri-edt", "fri-early-close",
+        "started-after-next-open", "started-before-next-close"])
+def test_second_close_cron_backs_up_the_session_that_just_closed(now, session_boundary):
+    worker_run = _run(999, session_boundary + timedelta(minutes=5))
+    decision, calls = _decide([worker_run], now, schedule="45 3 * * 2-6")
+    assert calls == [session_boundary]
+    assert decision.run is False
+
+
+def test_second_close_cron_on_a_holiday_night_runs_as_before():
+    # Thanksgiving Thu 2026-11-26: Fri 03:45 UTC follows no new session.
+    now = datetime(2026, 11, 27, 9, 0, tzinfo=UTC)
+    decision, calls = _decide([_run(999, datetime(2026, 11, 25, 22, 5, tzinfo=UTC))], now,
+                              schedule="45 3 * * 2-6")
+    assert decision.run is True and calls == []
+    assert "follows no new NYSE session" in decision.reason
 
 
 def test_waits_for_an_earlier_active_run_then_skips_on_its_success():
@@ -283,6 +315,19 @@ def test_gate_install_pattern_matches_the_pinned_requirements():
     assert picked == ["pandas", "pandas_market_calendars", "requests"]
 
 
+def test_close_has_a_gated_backup_due_after_the_no_close_window():
+    # From about 20:00 to 21:30 ET Yahoo's daily bar has no close, so the breadth guard
+    # fails a close run that starts then; a late-started 21:20 UTC backup often does.
+    # Pinned: every close cron is gated, and one is due 03:00-09:59 UTC (22:00 EST /
+    # 23:00 EDT or later), after that window even when it starts on time.
+    doc = _doc("market-data-close.yml")
+    scheduled = [e["cron"] for e in doc[True]["schedule"]]
+    step = next(s for s in doc["jobs"]["schedule-gate"]["steps"] if s.get("id") == "gate")
+    words = shlex.split(step["run"])
+    assert sorted(words[i + 1] for i, w in enumerate(words) if w == "--cron") == sorted(scheduled)
+    assert [c for c in scheduled if 3 <= int(c.split()[1]) <= 9], scheduled
+
+
 def test_stock_whales_is_not_gated():
     # A budget-cut stock-whales run succeeds without covering its session; later runs finish it.
     doc = _doc("stock-whales.yml")
@@ -303,8 +348,8 @@ def test_docs_table_matches_the_gated_workflows():
     rows = {}
     for row in table:
         cells = [c.strip().strip("`") for c in row.strip("|").split("|")]
-        rows[cells[0]] = (cells[1], cells[2].split()[0])
-    assert rows == {name: (crons[0], after) for name, (crons, after, _) in GATED.items()}
+        rows[cells[0]] = ([c.strip().strip("`") for c in cells[1].split(",")], cells[2].split()[0])
+    assert rows == {name: (crons, after) for name, (crons, after, _) in GATED.items()}
 
 
 @pytest.mark.parametrize("name", sorted(GATED))

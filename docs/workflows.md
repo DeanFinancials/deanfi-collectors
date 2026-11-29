@@ -9,7 +9,7 @@ Cron is UTC. ET equivalents drift by an hour with daylight saving time unless no
 | Workflow | Cron (UTC) | Due (ET); runs start hours later | Timeout (min) | Publishes |
 |---|---|---|---|---|
 | `market-data-intraday.yml` | `7,22,37,52 8-21 * * 1-5` plus self-dispatched handoffs and the deanfi-workers `deanfi-actions-backstop` restart check (every 15 min, weekdays 12:00–21:45 UTC) | every 15 min, weekdays 08:00–17:00 ET (DST-safe) | 12 (+15 timer job, +10 rescue job) | advance-decline, major-indexes, meanreversion, implied-volatility |
-| `market-data-close.yml` | `20 21 * * 1-5` | 4:20pm EST / 5:20pm EDT | 15 gate + 15 | same four sections, after the close |
+| `market-data-close.yml` | `20 21 * * 1-5`, `45 3 * * 2-6` | 4:20pm EST / 5:20pm EDT, and 10:45pm EST / 11:45pm EDT on the session day | 15 gate + 15 | same four sections, after the close |
 | `economy-indicators.yml` | `0 14 * * 1-5`, `0 17 * * 1-5` | 9am & 12pm EST / 10am & 1pm EDT | 10 | economy-breadth, consumer-credit, housing-affordability |
 | `etf-fund-flows.yml` | `0 1 * * 2-6`, `30 3 * * *` | 9pm and 11:30pm EDT / 8pm and 10:30pm EST; the 03:30 UTC run also catches weekend and late ETFIQ editions | 15 gate + 15 | etf-fund-flows |
 | `daily-news.yml` | `35 4 * * 2-6` | 11:35pm EST Mon–Fri / 12:35am EDT Tue–Sat (see Evening chain) | 5 resolve, 15 gate + 15 | daily-news, then dispatches deanfi-data combine-daily-snapshots.yml (dispatched runs only with `dispatch_combine`) |
@@ -30,7 +30,7 @@ On NYSE trading days the deanfi-workers `deanfi-actions-backstop` Worker dispatc
 
 | Workflow | Gated cron | Counts runs created from (ET, session date) |
 |---|---|---|
-| `market-data-close.yml` | `20 21 * * 1-5` | 17:00 |
+| `market-data-close.yml` | `20 21 * * 1-5`, `45 3 * * 2-6` | 17:00 |
 | `options-whales.yml` | `15 21 * * 1-5` | 17:00 |
 | `etf-fund-flows.yml` | `0 1 * * 2-6` | 19:55 |
 | `earnings-calendar.yml` | `45 3 * * 2-6` | 19:55 |
@@ -42,6 +42,7 @@ Caveats of counting any successful run:
 - A successful manual run counts too, including an `etf-fund-flows.yml` `mode=test` run that published nothing, so one after the boundary also stops that night's backup cron.
 - A successful manual run with non-default inputs (for example an `options-whales.yml` custom `lookback_days`) also counts as covering the session.
 - etf-fund-flows: when the Worker's 20:00 ET run finds no new ETFIQ edition it still succeeds, so the gated 01:00 UTC backup skips; the ungated 03:30 UTC cron still picks the edition up.
+- market-data-close: from about 20:00 to 21:30 ET Yahoo's daily bar for the session has no close, so the breadth guard fails any run that starts then. The late-started 21:20 UTC backup often lands there; the 03:45 UTC backup lands after it in both EST and EDT. Like the first, it skips when any run created after 17:00 ET on the session succeeded, including one that published a stale bar. It repairs deanfi-data, not that evening's Market Pulse input, which combine builds from about 21:00–23:30 ET.
 - market-data-close: a Worker run that succeeded with a stale bar also stops the backup; its "Verify recovered market date" step only requires a breadth date and prints the ET date, so it does not catch one.
 - Re-running a skipped scheduled run is gated again; use `workflow_dispatch` to force collection.
 
