@@ -21,8 +21,8 @@ on:
         required: false
         default: ""
   schedule:
-    # Late fallback only: the deanfi-actions-backstop Worker (deanfi-workers) dispatches
-    # this run with dispatch_combine and market_date from 21:00 ET on NYSE trading days.
+    # Weekday late run. The deanfi-actions-backstop Worker (deanfi-workers) also dispatches
+    # this workflow with dispatch_combine and market_date from 21:00 ET on NYSE trading days.
     # 04:35 UTC (23:35 EST / 00:35 EDT) starts after earnings-surprises' 04:05 UTC cron;
     # scheduled runs label the last completed session, so a start after midnight ET
     # is safe, and a holiday night skips.

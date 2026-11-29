@@ -50,9 +50,9 @@ from utils import (
 # =============================================================================
 
 
-def load_config() -> Dict[str, Any]:
-    """Load configuration from config.yml in this directory."""
-    config_path = Path(__file__).parent / "config.yml"
+def load_config(config_path: Optional[str] = None) -> Dict[str, Any]:
+    """Load configuration from config_path, or from config.yml in this directory."""
+    config_path = Path(config_path) if config_path is not None else Path(__file__).parent / "config.yml"
     with open(config_path, "r", encoding="utf-8") as f:
         return yaml.safe_load(f) or {}
 
@@ -368,13 +368,15 @@ def _bar_hlc(bar: Dict[str, Any]) -> Optional[Dict[str, float]]:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="Generate pivot points + SMAs via Alpaca daily bars")
-    parser.add_argument("--config", default="config.yml", help="Path to config.yml")
+    parser.add_argument(
+        "--config",
+        default=None,
+        help="Path to a config YAML file (default: config.yml next to this script)",
+    )
     parser.add_argument("--output", default=None, help="Override output filename")
     args = parser.parse_args()
 
-    # Mirror existing collectors: config is loaded from local config.yml.
-    # CLI flag is accepted for parity with earlier version but currently ignored.
-    cfg = load_config()
+    cfg = load_config(args.config)
 
     api_cfg = cfg.get("api", {})
     collector_cfg = cfg.get("collector", {})

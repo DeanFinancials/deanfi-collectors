@@ -10,7 +10,7 @@ This collector scans S&P 500 stocks for large trades that indicate institutional
 
 - **Dark Pool Detection**: Identifies trades executed on Exchange D (FINRA ADF / off-exchange)
 - **Direction Inference**: Uses Lee-Ready algorithm to determine if trades are buys or sells
-- **Dynamic Thresholds**: Automatically adjusts thresholds to capture 5-10 whale trades per ticker
+- **Dynamic Thresholds**: Steps up the value tiers until a ticker has at most 10 whale trades (`target_max`). If even the top tier leaves more, all of its trades are kept, capped at the 20 largest (`hard_max`)
 - **High-Confidence Filtering**: Separates trades with ≥80% direction confidence
 - **Sector Analysis**: Aggregates sentiment by GICS sector
 - **Split Output**: Summary JSON (aggregates) + Trades JSON (per-ticker details)
@@ -82,7 +82,7 @@ Every ticker uses these thresholds unadjusted: the `ticker_size.multipliers` in 
 
 The view covers the last **5 NYSE sessions**, each the 4:00am-8:00pm ET extended-hours day.
 
-Alpaca's Basic plan allows 200 requests/minute and SIP data only once it is 15 minutes old, and the trades endpoint has no size filter, so one run cannot read a whole session for 500 tickers. The workflow runs hourly in market hours plus once after 8pm ET. Each run:
+Alpaca's Basic plan allows 200 requests/minute and SIP data only once it is 15 minutes old, and the trades endpoint has no size filter, so one run cannot read a whole session for 500 tickers. The workflow runs hourly on weekdays from 8:20am EST / 9:20am EDT to 5:20pm EST / 6:20pm EDT, plus twice in the evening (~8:20pm ET on trading days, and 8:30pm EST / 9:30pm EDT). Each run:
 
 1. Reads every ticker forward from its cursor to 16 minutes ago, newest session first, paging through every trade, until `scan_budget_minutes`. Nothing is sent after the budget, including after a rate-limit wait; a ticker cut by it (including one not reached) resumes from the last trade read. A failed page also leaves the cursor at the last trade read. A ticker's session is complete only when its last page up to the window end was read (Alpaca's `end` is inclusive), so a failure right after a trade at the window end is read again. A symbol Alpaca rejects on its first page with `invalid symbol` counts as read. Up to 3 such symbols (fewer when that is over 5% of the tickers, but always 1) are tolerated; more fail the run without marking any of them read. A 429 is retried at most 4 times (5, 10, 20, 40s), never past the budget. If no read succeeds, the run exits non-zero and nothing is published; partial progress publishes.
 2. Keeps each session's 25 largest qualifying trades per ticker (`keep_per_ticker`; at most 20 are shown, so a canceled trade leaves the next one in place) in `sessions/YYYY-MM-DD.json` (published to deanfi-data `stock-whales/sessions/`; `keep_sessions` files are kept).

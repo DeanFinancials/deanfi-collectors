@@ -23,6 +23,7 @@ ET = ZoneInfo('America/New_York')
 
 # Add parent directory to path for shared modules
 sys.path.insert(0, str(Path(__file__).parent.parent))
+from shared import update_schedules
 from shared.fetch_guard import assert_enough_succeeded
 from shared.yf_session import make_session
 from shared.yf_retry import with_429_retry
@@ -122,7 +123,7 @@ def fetch_major_indices_snapshot():
         '_README': {
             'description': 'Implied volatility snapshot for major U.S. index ETFs',
             'data_source': 'yfinance (Yahoo Finance) - Options data',
-            'update_frequency': 'Real-time (run script to update)',
+            'update_frequency': update_schedules.MARKET_DATA,
             'last_updated': datetime.now(ET).isoformat(),
             'num_symbols': len(results),
             'symbols': list(results.keys()),

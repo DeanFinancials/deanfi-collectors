@@ -30,6 +30,7 @@ from datetime import datetime
 
 # Add parent directory to path for shared modules
 sys.path.insert(0, str(Path(__file__).parent.parent))
+from shared import update_schedules
 from shared.yf_frames import cached_ticker_frames
 from shared.fetch_guard import assert_enough_succeeded
 from shared.yf_session import make_session
@@ -261,7 +262,7 @@ def main():
             'title': 'Price vs Moving Average - Mean Reversion Snapshot',
             'description': 'Current price distance from key moving averages for major US ETFs',
             'purpose': 'Identify overbought/oversold conditions and potential mean reversion opportunities',
-            'update_frequency': 'Every 10 minutes during market hours',
+            'update_frequency': update_schedules.MARKET_DATA,
             'indices_tracked': [idx['symbol'] for idx in INDICES],
             'moving_averages': {
                 'ma_20': '20-day SMA (short-term trend, ~1 month)',

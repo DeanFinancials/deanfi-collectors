@@ -181,8 +181,3 @@ data_quality:
     - "Moving averages are simple averages (SMA), not exponential"
     - "All calculations use adjusted closing prices"
     - "Insufficient data periods will show null values"
-  
-  update_frequency:
-    production: "Every 10 minutes during market hours"
-    after_hours: "Once at market close (4:00 PM ET)"
-    weekends: "No updates (markets closed)"

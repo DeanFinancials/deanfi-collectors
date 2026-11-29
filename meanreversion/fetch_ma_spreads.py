@@ -29,6 +29,7 @@ from datetime import datetime
 
 # Add parent directory to path for shared modules
 sys.path.insert(0, str(Path(__file__).parent.parent))
+from shared import update_schedules
 from shared.fetch_guard import assert_enough_succeeded
 from shared.yf_frames import cached_ticker_frames
 
@@ -291,7 +292,7 @@ def main():
             'title': 'Moving Average Spreads - Mean Reversion Snapshot',
             'description': 'Current spread between moving average pairs for major US ETFs',
             'purpose': 'Identify extreme MA spreads that may signal mean reversion opportunities',
-            'update_frequency': 'Every 10 minutes during market hours',
+            'update_frequency': update_schedules.MARKET_DATA,
             'indices_tracked': [idx['symbol'] for idx in INDICES],
             'ma_pairs_analyzed': {
                 'short_term_vs_intermediate': '20-day vs 50-day MA (swing trading timeframe)',

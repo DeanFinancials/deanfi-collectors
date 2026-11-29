@@ -2,10 +2,12 @@ name: Options Whale Trades Collection
 
 on:
   schedule:
-    # Fallback for the deanfi-actions-backstop Worker's 17:10 ET trading-day dispatch;
-    # fires 4:15pm EST / 5:15pm EDT. The window is the last 5 completed sessions, and
-    # deanfi-data's combine (dispatched by daily-news from 21:00 ET) must see that
-    # day's session, so start early to leave margin for late cron starts.
+    # Runs every weekday at 4:15pm EST / 5:15pm EDT. On trading days the
+    # deanfi-actions-backstop Worker also dispatches it at 17:10 ET (retry 17:15 ET),
+    # skipped when a recent run exists (docs/workflows.md, Evening chain).
+    # The window is the last 5 completed sessions, and deanfi-data's combine
+    # (dispatched by daily-news from 21:00 ET) must see that day's session, so
+    # start early to leave margin for late cron starts.
     # Alpaca's 200 requests/minute limit is shared with stock whales through the
     # alpaca-api concurrency group, which queues this behind any stock-whales scan.
     - cron: '15 21 * * 1-5'

@@ -25,6 +25,7 @@ Data Sources (in priority order):
 - Alpha Vantage API: Second fallback for annual data
 - Finnhub "Financials As Reported": Third fallback (raw SEC XBRL data, great for banks/REITs)
 - Finnhub API: Fallback for quarterly data when SEC is incomplete
+- FMP (Financial Modeling Prep): Last annual fallback; needs FMP_API_KEY and fmp.enabled
 
 The fallback hierarchy ensures maximum data coverage, especially for:
 - Financial sector companies (banks use different revenue concepts)
@@ -171,7 +172,7 @@ class Config:
     yfinance_enabled: bool
     alphavantage_enabled: bool
     alphavantage_api_key: str
-    fmp_enabled: bool  # Financial Modeling Prep (tiebreaker for discrepancies)
+    fmp_enabled: bool  # Financial Modeling Prep (lowest-priority annual fallback)
     fmp_api_key: str
 
     @staticmethod
@@ -650,7 +651,7 @@ def finnhub_as_reported_quarterly_financials(symbol: str, api_key: str, quarters
 
 
 # ============================================================================
-# Multi-Source Validation (Consensus-Based)
+# Multi-Source Validation (priority source plus 5% agreement check)
 # ============================================================================
 
 def _values_match(v1: float, v2: float, tolerance_pct: float) -> bool:
@@ -670,6 +671,8 @@ def validate_across_sources(
 ) -> ValidationResult:
     """
     Cross-validate a value using consensus-based voting.
+    
+    This function has no callers; the annual fallback uses get_fallback_value().
     
     Logic:
     - If 2+ sources agree (within tolerance): Use the consensus value, status = "validated"
@@ -775,8 +778,9 @@ def gather_all_fallback_data(
     1. yfinance: Free, no API key required (primary fallback)
     2. Alpha Vantage: Requires ALPHA_VANTAGE_API_KEY (secondary fallback)
     3. Finnhub As Reported: Free SEC filings data (tertiary fallback, excellent for banks/REITs)
-    
-    FMP is disabled by default due to API limits (250 calls/day).
+    4. FMP: Requires FMP_API_KEY and fmp.enabled (lowest priority; free tier is
+       250 calls/day). A missing fmp key in config.yml means disabled; the
+       shipped config.yml enables it, so it runs whenever FMP_API_KEY is set.
     Standard Finnhub is reserved for quarterly fallback only.
     
     Returns dict mapping source name to DataFrame with columns: end, revenue, eps_diluted
@@ -802,8 +806,8 @@ def gather_all_fallback_data(
         if not far_df.empty:
             all_sources["finnhub_as_reported"] = far_df
     
-    # FMP is optional - disabled by default due to 250 calls/day limit
-    # Only enable if you have a premium FMP account
+    # FMP (optional): runs when fmp.enabled is true and FMP_API_KEY is set.
+    # The shipped config enables it; free-tier 402 tickers return no data.
     if config.fmp_enabled and config.fmp_api_key:
         fmp_df = fmp_annual_financials(ticker, config.fmp_api_key, years_to_fetch)
         if not fmp_df.empty:
@@ -822,10 +826,12 @@ def get_fallback_value(
     
     Priority: yfinance > alphavantage > finnhub_as_reported > fmp
     
-    If only one source has data, use it (status = "single_source").
-    If multiple sources have data and agree (within 5%), use yfinance (status = "validated").
-    If multiple sources disagree (>5% diff), use yfinance but flag as "discrepancy".
-    
+    The value is always from the highest-priority source that has one.
+    If only one source has data, status = "single_source".
+    If several have data, status = "validated" when they agree within 5%, else
+    "discrepancy". The spread is (max - min) / max; with 2+ sources, when the
+    largest value is <= 0 it is taken as 0, so the result is "validated".
+
     Args:
         year_date: Fiscal year end date (e.g., "2024-12-31")
         all_sources: Dict from gather_all_fallback_data()
@@ -890,7 +896,7 @@ def get_fallback_value(
     discrepancy_pct = ((max_val - min_val) / max_val) * 100 if max_val > 0 else 0
     
     if discrepancy_pct <= 5.0:
-        # Sources agree - use primary source (yfinance)
+        # Sources agree - use the highest-priority source
         return ValidationResult(
             value=selected_value,
             status="validated",
@@ -899,7 +905,7 @@ def get_fallback_value(
             discrepancy_pct=round(discrepancy_pct, 2)
         )
     else:
-        # Sources disagree - use primary source but flag as discrepancy
+        # Sources disagree - use the highest-priority source but flag as discrepancy
         return ValidationResult(
             value=selected_value,
             status="discrepancy",
@@ -918,8 +924,9 @@ def cross_validate_fallback_year(
     """
     Get a value from fallback sources with status tracking.
     
-    This is a wrapper around get_fallback_value() for backward compatibility.
-    Uses yfinance as primary, Alpha Vantage as secondary.
+    Thin wrapper around get_fallback_value(): highest-priority source with a value
+    (yfinance > alphavantage > finnhub_as_reported > fmp). tolerance_pct is ignored;
+    get_fallback_value() uses a fixed 5%.
     """
     return get_fallback_value(year_date, all_sources, metric)
 
@@ -1411,7 +1418,7 @@ def finnhub_as_reported_annual_financials(symbol: str, api_key: str, years_to_fe
 
 
 # ============================================================================
-# Financial Modeling Prep (FMP) - Primary Validation Source
+# Financial Modeling Prep (FMP) - Lowest-Priority Annual Fallback
 # ============================================================================
 
 def fmp_annual_financials(symbol: str, api_key: str, years_to_fetch: int = 6, timeout: int = 15) -> pd.DataFrame:
@@ -1854,8 +1861,13 @@ def extract_company_data(
     need_annual_fallback = (annual_null_revenue > 0 or annual_null_eps > 0 or len(annual_data) == 0 or need_more_years)
     
     if need_annual_fallback:
-        # Gather data from ALL available fallback sources for consensus-based validation
-        # FMP is now included upfront for 2-out-of-3 consensus voting
+        # Gather data from ALL available fallback sources for cross-source validation
+        # Every enabled source (incl. FMP) is fetched up front. get_fallback_value()
+        # takes the highest-priority source with a value (yfinance > alphavantage >
+        # finnhub_as_reported > fmp) and marks it validated if all values are within
+        # 5% of each other, else discrepancy (single_source if only one has data).
+        # With 2+ sources, when the largest value is zero or negative the spread is
+        # taken as 0, so the value is marked validated.
         all_fallback_sources = gather_all_fallback_data(ticker, config, config.years_to_fetch)
         
         if all_fallback_sources:
@@ -1904,7 +1916,7 @@ def extract_company_data(
                         if year not in existing_years:
                             all_year_dates[year] = end
             
-            # Add missing years with cross-validation (consensus-based)
+            # Add missing years: highest-priority source's value, with the 5% agreement check
             for year, year_date in all_year_dates.items():
                 if year not in existing_years:
                     rev_validation = cross_validate_fallback_year(year_date, all_fallback_sources, "revenue", 5.0)

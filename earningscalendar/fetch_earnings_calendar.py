@@ -19,13 +19,14 @@ from typing import Dict, List, Optional, Any
 
 import sys
 sys.path.insert(0, str(Path(__file__).parent.parent))
+from shared import update_schedules
 from shared.spx_universe import get_spx_tickers
 from shared.redact import redact_secrets
 from shared.ticker_metadata import get_company_name
 
 
 def add_company_names(events: List[Dict]) -> List[Dict]:
-    """Set companyName on each event from the Schwab ticker CSV (None when unknown)."""
+    """Set companyName on each event: live S&P 500 constituents table, then Schwab CSV, else None."""
     for event in events:
         event['companyName'] = get_company_name(event.get('symbol') or '')
     return events
@@ -232,12 +233,12 @@ class EarningsCalendarFetcher:
             'field_descriptions': {
                 'date': 'Earnings release date (YYYY-MM-DD)',
                 'symbol': 'Stock ticker symbol',
-                'companyName': 'Company name from the Schwab ticker list (null when the ticker is not listed there)',
+                'companyName': 'Company name from the live S&P 500 constituents table, falling back to the Schwab ticker list (null when neither lists the ticker)',
                 'epsActual': 'Actual non-GAAP earnings per share (null if not yet reported)',
                 'epsEstimate': 'Estimated earnings per share from analyst consensus',
                 'revenueActual': 'Actual revenue in dollars (null if not yet reported)',
                 'revenueEstimate': "Revenue estimate including Finnhub's proprietary estimates",
-                'hour': 'Timing of announcement: bmo (before market open), amc (after market close), dmh (during market hours)',
+                'hour': 'Timing of announcement: bmo (before market open), amc (after market close), dmh (during market hours), or "" (time not specified)',
                 'quarter': 'Fiscal quarter (1, 2, 3, or 4)',
                 'year': 'Fiscal year'
             },
@@ -248,7 +249,7 @@ class EarningsCalendarFetcher:
                 'timing_patterns': 'Group by hour to see which companies report bmo vs amc',
                 'calendar_planning': 'Use date field to plan trading around earnings events'
             },
-            'update_frequency': 'Daily recommended to capture new earnings announcements and updated estimates',
+            'update_frequency': update_schedules.EARNINGS_CALENDAR,
             'sorting': 'Events sorted by date (most recent first)',
             'note_on_nulls': 'epsActual and revenueActual are null for future earnings (not yet reported)'
         }

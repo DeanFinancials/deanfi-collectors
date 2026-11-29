@@ -1,18 +1,22 @@
 # Stock Whale Collector Configuration
 # ====================================
-# Detects large stock trades ("whale trades") for S&P 500 constituents
-# using the Alpaca Markets Stock Trades API.
-# Focus on dark pool (off-exchange) institutional activity.
+# Detects large stock trades ("whale trades") for S&P 500 constituents from the
+# Alpaca Markets SIP trades and quotes API (/v2/stocks/{symbol}/trades and /quotes),
+# flagging dark pool (exchange D, off-exchange) trades. Read by
+# stockwhales/fetch_stock_whales.py; run by .github/workflows/stock-whales.yml.
 
 # Data Collection Settings
 # ------------------------
 collection:
-  # NYSE sessions in the published view. Each session is read forward hourly and kept
-  # in the session store (stockwhales/session_store.py), so the view fills in as the
-  # sessions are collected.
+  # NYSE sessions in the published view. Each session is read forward by the hourly runs
+  # (plus two evening runs after 8pm ET) and kept in the session store (stockwhales/session_store.py,
+  # published to deanfi-data stock-whales/sessions/). The view holds every complete
+  # session plus the newest one while it is still being read, once at least one ticker
+  # has recorded progress in it.
   lookback_trading_days: 5
 
-  # Session files kept in the store (older ones are deleted)
+  # Session files kept in the store: the last keep_sessions NYSE trading days
+  # (files for older dates are deleted)
   keep_sessions: 10
 
   # Largest qualifying trades stored per ticker and session. Above thresholds.hard_max
@@ -22,7 +26,8 @@ collection:
   # Trades per page (Alpaca maximum 10000)
   page_limit: 10000
 
-  # Basic plan: SIP data only once it is 15 minutes old
+  # Basic plan: SIP data only once it is 15 minutes old; each run reads up to this
+  # many minutes ago
   sip_delay_minutes: 16
 
   # Per-run time budgets. Scanning stops at scan_budget_minutes and resumes next run;
@@ -38,25 +43,34 @@ collection:
 # A trade qualifies as a "whale" when its value >= the tier's value threshold, and it
 # is an ordinary trade (auction, official open/close, average-price, contingent and
 # other non-market prints are excluded; see session_store.EXCLUDED_CONDITIONS).
-# The tier `shares` fields are no longer used for selection.
+# Share counts are not used for selection.
 #
-# We start at the minimum threshold and step up until we have target_max or fewer trades
-# Never go below minimum thresholds even if no trades are found
+# Per ticker, across the sessions in view, selection steps through `tiers` from the
+# lowest and stops at the first tier with target_max or fewer trades. If even the top
+# tier leaves more than target_max, all of that tier's trades are kept, trimmed to the
+# hard_max largest only when there are more than hard_max. A ticker can therefore
+# publish up to hard_max trades.
 thresholds:
-  # Minimum thresholds (never go below these)
+  # Required key (removing it raises KeyError), but it does not affect selection or
+  # output: it is the fallback for effective_threshold.shares in stock_whale_trades.json,
+  # which every published ticker already has from its tier.
   minimum_shares: 5000       # 5K shares
+  # Scan floor: only trades worth at least this are stored as candidates. Also published
+  # as metadata.minimum_value_threshold.
   minimum_value: 1000000     # $1M
   
-  # Target number of trades per ticker
+  # Required key (removing it raises KeyError), but it does not affect selection or
+  # output: it is passed to the tier search, which does not use it.
   target_min: 5
+  # Stop stepping up at the first tier with this many trades or fewer
   target_max: 10
   
-  # Absolute maximum trades to return per ticker (even if more qualify)
+  # Absolute maximum trades to return per ticker, applied after the tier is chosen.
+  # With target_max below it, it trims only when even the top tier leaves more than this.
   hard_max: 20
   
-  # Threshold tiers to try (in ascending order)
-  # Format: [share_threshold, value_threshold]
-  # We step through these until we have <= target_max trades
+  # Threshold tiers to try, in ascending order. Only `value` selects trades; the
+  # chosen tier's `shares` and `value` are published as the ticker's effective_threshold.
   tiers:
     - shares: 5000
       value: 1000000       # $1M
@@ -75,8 +89,11 @@ thresholds:
     - shares: 1000000
       value: 250000000     # $250M
 
-# Tier Labels for Display
-# -----------------------
+# Tier Labels
+# -----------
+# Each selected trade's size tier by value (min inclusive, max exclusive). The label is
+# published as the trade's `tier`; summary tier_breakdown keys are these tier names.
+# The emoji is set on each trade but not published.
 tier_labels:
   notable:
     min_value: 1000000
@@ -117,20 +134,22 @@ direction:
 
 # Ticker Size Multipliers
 # -----------------------
-# Larger, more liquid tickers require higher thresholds to be considered "whale"
-# These multipliers are applied to the threshold tiers
+# Multipliers scale the tier values by a ticker's size class, read from
+# ticker_size.classifications (ticker -> mega/large/mid/small). No classifications are
+# set, so every ticker is `mid` (1.0x) and these multipliers have no effect.
 ticker_size:
   multipliers:
-    mega: 2.0    # SPY, QQQ, AAPL, MSFT, etc. - very liquid
-    large: 1.5   # TSLA, NVDA, META - highly active
-    mid: 1.0     # Standard threshold (default)
-    small: 0.5   # Less liquid names
+    mega: 2.0
+    large: 1.5
+    mid: 1.0     # every ticker (no classifications set)
+    small: 0.5
 
 # Rate Limiting Settings
 # ----------------------
-# Alpaca API rate limits: 200 requests/minute for standard tier
+# Alpaca Basic plan: 200 requests/minute per account. The options-whales collector uses
+# the same account; the workflows' alpaca-api concurrency group keeps their scans apart.
 rate_limiting:
-  # Maximum requests per minute (set to 180 to have buffer)
+  # Maximum requests per minute across all workers (180 leaves a buffer)
   max_requests_per_minute: 180
   
   # Parallel request threads sharing the rate limit
@@ -138,6 +157,7 @@ rate_limiting:
 
 # Exchange Codes Reference
 # ------------------------
+# exchange_names gives the `name` of each code in the summary exchange_breakdown.
 # D = FINRA ADF (Dark Pool / Off-Exchange) - INSTITUTIONAL
 # A = NYSE American
 # B = NASDAQ BX
@@ -176,6 +196,8 @@ exchange_names:
 
 # Interpretation Guidance
 # -----------------------
+# tier_descriptions and dark_pool_context are copied into the summary _README.
+# direction_methodology is not read by any code.
 interpretation:
   tier_descriptions:
     notable: "Notable institutional activity ($1M-$2.5M)"

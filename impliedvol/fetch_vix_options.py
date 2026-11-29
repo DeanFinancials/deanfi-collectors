@@ -23,6 +23,7 @@ ET = ZoneInfo('America/New_York')
 
 # Add parent directory to path for shared modules
 sys.path.insert(0, str(Path(__file__).parent.parent))
+from shared import update_schedules
 from shared.fetch_guard import assert_enough_succeeded
 from shared.yf_session import make_session
 from shared.yf_retry import with_429_retry
@@ -124,7 +125,7 @@ def fetch_vix_snapshot():
         '_README': {
             'description': 'Implied volatility snapshot for VIX options (volatility of volatility)',
             'data_source': 'yfinance (Yahoo Finance) - VIX options data',
-            'update_frequency': 'Real-time (run script to update)',
+            'update_frequency': update_schedules.MARKET_DATA,
             'last_updated': datetime.now(ET).isoformat(),
             'symbol': symbol,
             'important_note': 'VIX options measure volatility OF volatility - different from equity options',

@@ -26,6 +26,7 @@ from typing import Dict, List, Optional
 
 # Add parent directory to path for shared modules
 sys.path.insert(0, str(Path(__file__).parent.parent))
+from shared import update_schedules
 from shared.fetch_guard import assert_enough_succeeded
 from shared.yf_session import make_session
 from shared.yf_retry import with_429_retry
@@ -150,7 +151,7 @@ def create_us_major_etf_prices_json():
             "title": "US Major ETF Prices - Current Snapshot",
             "description": "Lightweight current price snapshot for key US market ETFs (SPY/DIA/IWM/QQQ)",
             "purpose": "Provide a small, easy-to-consume JSON for site widgets and pages that just need the latest ETF prices",
-            "update_frequency": ETF_PRICES_CONFIG.get("update_frequency") or "Every 10 minutes during market hours",
+            "update_frequency": update_schedules.MARKET_DATA,
             "data_source": "Yahoo Finance (yfinance)",
             "notes": {
                 "pricing_field": "Price is the latest available intraday close from the most recent 5-minute bar.",
@@ -246,7 +247,7 @@ def create_snapshot_json():
             "title": "US Major Market Indices - Daily Snapshot",
             "description": "Core US equity indices representing the broad market, large-cap, mid-cap, and small-cap segments",
             "purpose": "Track overall US market performance across different market capitalizations",
-            "update_frequency": "Daily after market close (4:00 PM ET)",
+            "update_frequency": update_schedules.MARKET_DATA,
             "data_source": "Yahoo Finance (yfinance)",
             "last_updated": format_timestamp(),
             "trading_days": f"{HISTORICAL_DAYS} trading days per year",

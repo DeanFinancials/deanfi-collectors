@@ -39,6 +39,7 @@ import yaml
 # Add parent directory to path for shared imports
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
+from shared import update_schedules
 from shared.spx_universe import get_spx_tickers
 from shared.sector_mapping import get_sector
 from shared.ticker_metadata import get_industry, get_sub_industry
@@ -461,7 +462,7 @@ def generate_readme_section(config: Dict) -> Dict:
         },
         "dark_pool_context": config['interpretation']['dark_pool_context'],
         "tier_descriptions": config['interpretation']['tier_descriptions'],
-        "update_schedule": "Weekdays hourly at 13:20-22:20 UTC (8:20am-5:20pm EST / 9:20am-6:20pm EDT), plus 01:30 UTC after the 8pm ET close of extended hours"
+        "update_schedule": update_schedules.STOCK_WHALES
     }
 
 

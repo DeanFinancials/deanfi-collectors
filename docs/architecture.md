@@ -18,7 +18,7 @@ deanfi-collectors (this repo)
 - The R2 sync is a second failure point. If the website shows stale data but collectors succeeded, check the sync-to-r2.yml run history in `deanfi-data`.
 - The website reads `https://r2.deanfi.com/data_freshness.json`, which the workflows here update (see Freshness below).
 - Worst-case latency from collection to a user seeing data is roughly 20 minutes: the 15-minute intraday cadence, about a minute of R2 sync, and the website's 5-minute client cache.
-- `daily-news.yml` dispatches the deanfi-data workflow combine-daily-snapshots.yml, which builds the Market Pulse input (see `docs/context.md`): after dispatched runs with `dispatch_combine` set, and after scheduled runs unless that session's input is already built. Evening timing and fallbacks are in `docs/workflows.md` (Evening chain).
+- `daily-news.yml` dispatches the deanfi-data workflow combine-daily-snapshots.yml, which builds the Market Pulse input (see `docs/context.md`): after dispatched runs with `dispatch_combine` set, and after scheduled runs unless that session's input is already built. Evening timing and crons are in `docs/workflows.md` (Evening chain).
 
 ## Workflow anatomy
 
@@ -59,7 +59,7 @@ This serialises pushes. `queue: max` keeps pending runs queued, up to GitHub's c
 
 GitHub cron can run hours late or be dropped, so `market-data-intraday.yml` chains itself: after each run a slim `schedule-next` job waits and dispatches the next run 15 minutes after the current one started. If that job fails, a `rescue-handoff` job dispatches the next run from a fresh runner unless a newer run already exists. If the chain stops anyway, the Cloudflare Worker `deanfi-actions-backstop` (deanfi-workers repo) checks every 15 minutes on weekdays 12:00–21:45 UTC and dispatches a `source=manual` run when no run is active and none started in the last 25 minutes; the newest run owns the handoff, so this cannot fork the chain. Cron (`7,22,37,52 8-21 * * 1-5` UTC) is a further backup, but GitHub fires it only a few times a day. `scripts/check_market_collection.py` decides whether a run collects: only weekdays 08:00–17:00 America/New_York, and not if all four market sections were published in the last 10 minutes. Details, the disable switch and costs are in `scheduler/README.md`.
 
-`market-data-close.yml` runs once after the close (21:20 UTC) as a safety net so the closing session is always captured.
+`market-data-close.yml` collects the closing session: the Worker dispatches it at ~17:05 ET on trading days, and its weekday 21:20 UTC cron (4:20pm EST / 5:20pm EDT) runs as well (`docs/workflows.md`, Evening chain).
 
 ## Price cache
 

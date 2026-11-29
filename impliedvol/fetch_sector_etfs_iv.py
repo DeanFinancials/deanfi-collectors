@@ -10,6 +10,7 @@ Outputs:
 """
 
 import json
+import sys
 import yaml
 from datetime import datetime
 from zoneinfo import ZoneInfo
@@ -18,6 +19,9 @@ import pandas as pd
 
 # Use Eastern Time for market data timestamps
 ET = ZoneInfo('America/New_York')
+
+sys.path.insert(0, str(Path(__file__).parent.parent))
+from shared import update_schedules
 
 from utils import (
     get_option_snapshot,
@@ -106,7 +110,7 @@ def fetch_sector_etfs_snapshot():
         '_README': {
             'description': 'Implied volatility snapshot for S&P 500 sector ETFs',
             'data_source': 'yfinance (Yahoo Finance) - Options data',
-            'update_frequency': 'Real-time (run script to update)',
+            'update_frequency': update_schedules.MARKET_DATA,
             'last_updated': datetime.now(ET).isoformat(),
             'num_symbols': len(results),
             'symbols': list(results.keys()),

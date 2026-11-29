@@ -39,6 +39,7 @@ import yaml
 # Add parent directory to path for shared imports
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
+from shared import update_schedules
 from shared.spx_universe import get_spx_tickers
 from shared.sector_mapping import get_sector
 from shared.ticker_metadata import get_industry, get_sub_industry
@@ -638,7 +639,7 @@ def generate_readme_section(config: Dict) -> Dict:
         },
         "tier_descriptions": config['interpretation']['tier_descriptions'],
         "dte_bucket_descriptions": config['interpretation']['dte_buckets'],
-        "update_schedule": "Weekdays at 21:15 UTC, after the close (4:15 PM EST / 5:15 PM EDT)"
+        "update_schedule": update_schedules.OPTIONS_WHALES
     }
 
 

@@ -17,7 +17,7 @@ doc-sync reads this file. Keep it under 60 lines. Owning-record policy: the docs
 
 | Code path | Docs |
 | --- | --- |
-| `.github/workflows/*.yml` | `docs/workflows.md`, `docs/architecture.md` |
+| `.github/workflows/*.yml` | `docs/workflows.md`, `docs/architecture.md`; schedule text also in `shared/update_schedules.py` (`_README` strings), `README.md`, `optionswhales/README.md`, `stockwhales/README.md` |
 | `shared/*.py` | `docs/collectors.md` |
 | `dailynews/**` | `docs/workflows.md` (Evening chain), `docs/context.md` |
 | `scripts/*.py` | `docs/architecture.md`, `docs/workflows.md` |

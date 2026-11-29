@@ -9,7 +9,6 @@
 # This is designed for easy reuse across site pages without needing to parse larger datasets.
 us_major_etf_prices:
   description: "Current price snapshot for 4 major US market ETFs"
-  update_frequency: "Every 10 minutes during market hours"
   output_file: "us_major_etf_prices.json"
   tickers: ["SPY", "DIA", "IWM", "QQQ"]
 
@@ -482,7 +481,6 @@ currency_indices:
 settings:
   historical_days: 252  # 1 trading year
   data_source: "Yahoo Finance (yfinance)"
-  update_frequency: "On-demand (manual script execution)"
   timezone: "US/Eastern"
   
   technical_indicators:

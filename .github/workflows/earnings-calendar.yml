@@ -2,7 +2,8 @@ name: Earnings Calendar Collection
 
 on:
   schedule:
-    # Weeknights at 10:45pm Eastern (03:45 UTC Tue-Sat) to capture the next session's calendar
+    # Runs alongside the deanfi-actions-backstop Worker's 20:00 ET trading-day dispatch:
+    # weeknights at 03:45 UTC Tue-Sat to capture the next session's calendar.
     # GitHub Actions cron uses UTC; 03:45 UTC maps to:
     #   - 10:45pm EST (standard time roughly Nov-Mar)
     #   - 11:45pm EDT (daylight saving time roughly Mar-Nov)

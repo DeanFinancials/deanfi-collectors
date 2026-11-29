@@ -31,4 +31,4 @@ cd supportresistence
 python fetch_support_resistence.py
 ```
 
-Override the output filename with `--output support_resistence.json`. The collector always reads `supportresistence/config.yml`; `--config` is accepted but ignored.
+Override the output filename with `--output support_resistence.json`. Load a different config file with `--config path/to/config.yml` (relative paths resolve from the working directory); without it the collector reads `supportresistence/config.yml`.

@@ -1,6 +1,7 @@
 name: Stock Whale Trades Collection
 
-# Hourly in market hours: each run reads every S&P 500 ticker forward from its cursor in
+# Hourly on weekdays plus evening runs (see crons; the Worker also dispatches ~20:20 ET on
+# trading days): each run reads every S&P 500 ticker forward from its cursor in
 # the session store (deanfi-data stock-whales/sessions/), so the 5-session view covers
 # whole sessions within Alpaca Basic's 200 requests/minute (stockwhales/README.md).
 on:
