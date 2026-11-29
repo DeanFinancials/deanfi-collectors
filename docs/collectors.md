@@ -31,7 +31,7 @@ Collector READMEs with dataset detail: `consumercredit/README.md`, `etffundflows
 |---|---|
 | `cache_manager.py` | `CachedDataFetcher`: parquet price cache with incremental yfinance downloads (see `docs/architecture.md`). |
 | `yf_frames.py` | `ticker_frame` reads one ticker from any yfinance column layout; `cached_ticker_frames` fetches a script's whole symbol set through the price cache under one key per (symbol set, period), used by `majorindexes/` and `meanreversion/`. |
-| `fetch_guard.py`, `yf_retry.py`, `yf_session.py` | yfinance failure guards (see `docs/architecture.md`). |
+| `fetch_guard.py`, `yf_retry.py`, `yf_session.py` | Fetch failure guards: the zero-success guard used by yfinance, Finnhub, Alpaca, SEC and ETFIQ collectors, and yfinance retry and session helpers (see `docs/architecture.md`). |
 | `spx_universe.py` | S&P 500 constituents: Wikipedia first, then `Schwab-Tickers-Combined-Final.csv` (rows whose `Index` contains `S&P 500`), then a GitHub dataset, then a hardcoded list. The single source of truth; no collector-local copies. |
 | `sp100_universe.py` | S&P 100 constituents. |
 | `sector_mapping.py`, `ticker_metadata.py`, `ticker_utils.py` | GICS sector and company name lookup: the live Wikipedia constituents table first (fetched once per run; `DEANFI_SKIP_LIVE_CONSTITUENTS` turns it off), then the Schwab CSV (`Sector`, `Description`), then, for sectors, the hardcoded map. Ticker normalisation (`BRK-B` ↔ `BRK.B`). |

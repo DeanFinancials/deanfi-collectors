@@ -23,6 +23,7 @@ from shared import update_schedules
 from shared.spx_universe import get_spx_tickers
 from shared.redact import redact_secrets
 from shared.ticker_metadata import get_company_name
+from shared.fetch_guard import assert_enough_succeeded
 
 
 def add_company_names(events: List[Dict]) -> List[Dict]:
@@ -134,8 +135,12 @@ class EarningsCalendarFetcher:
             
             if response.status_code == 200:
                 data = response.json()
-                earnings_calendar = data.get('earningsCalendar', [])
+                earnings_calendar = data.get('earningsCalendar') if isinstance(data, dict) else None
                 
+                if not isinstance(earnings_calendar, list):
+                    print(f"  ✗ {symbol}: unexpected response body")
+                    self.stats['failed'] += 1
+                    return None
                 if earnings_calendar:
                     self.stats['successful'] += 1
                     self.stats['total_earnings_events'] += len(earnings_calendar)
@@ -288,6 +293,13 @@ def main():
     
     # Fetch all earnings calendar data
     earnings_data = fetcher.fetch_all_earnings()
+    
+    # A 200 response with an empty event list is a successful call; only failed calls count against the guard.
+    assert_enough_succeeded(
+        fetcher.stats['successful'] + fetcher.stats['no_data'],
+        fetcher.stats['total_tickers'],
+        label="earnings calendar",
+    )
     
     # Save to JSON
     output_file = fetcher.config['output']['earnings_calendar_file']

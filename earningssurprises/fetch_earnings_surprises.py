@@ -33,6 +33,7 @@ import sys
 sys.path.insert(0, str(Path(__file__).parent.parent))
 from shared.spx_universe import get_spx_tickers
 from shared.redact import redact_secrets
+from shared.fetch_guard import assert_enough_succeeded
 
 
 class EarningsSurprisesFetcher:
@@ -130,6 +131,7 @@ class EarningsSurprisesFetcher:
             for quarter_data in data:
                 if not all(key in quarter_data for key in ['actual', 'estimate', 'period', 'quarter', 'year']):
                     print(f"  ⚠ {symbol}: Incomplete data structure")
+                    self.stats['failed'] += 1
                     return None
             
             print(f"  ✓ {symbol}: {len(data)} quarters retrieved")
@@ -238,6 +240,13 @@ def main():
     
     # Fetch all earnings data
     earnings_data = fetcher.fetch_all_earnings()
+    
+    # A 200 response with no quarters is a successful call; only failed calls count against the guard.
+    assert_enough_succeeded(
+        fetcher.stats['successful'] + fetcher.stats['no_data'],
+        fetcher.stats['total_tickers'],
+        label="earnings surprises",
+    )
     
     # Save to JSON
     output_file = fetcher.config['output']['raw_data']
