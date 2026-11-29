@@ -26,7 +26,7 @@ Cron is UTC. ET equivalents drift by an hour with daylight saving time unless no
 
 ### Evening chain
 
-On NYSE trading days the deanfi-workers `deanfi-actions-backstop` Worker dispatches the evening workflows on time (ET): `market-data-close.yml` at 17:05, `options-whales.yml` at 17:10, `etf-fund-flows.yml` (`mode=full`), `earnings-calendar.yml` and `earnings-surprises.yml` at 20:00 and `stock-whales.yml` at 20:20. From 21:00 it dispatches `daily-news.yml` with `dispatch_combine=true` and `market_date=<session>` once those runs finish; it waits for them until 22:30, then dispatches anyway, and retries a failed daily-news run until 23:30. It finds that run by its title, `Daily News <session> (combine)` (the workflow's `run-name`). daily-news then dispatches deanfi-data combine-daily-snapshots.yml, which starts the website's Market Pulse article. Morning recovery: on trading-day mornings the Worker dispatches combine at 04:30/05:30 ET when the public archive for the previous session is missing (HTTP 404) and no combine run is active and none created at or after 04:00 ET that morning has failed; it also re-runs daily-news at 04:00/04:45 ET first when needed. Friday's session is therefore recovered on Monday. The crons above are fallbacks; none that fires before 21:00 ET starts the article chain.
+On NYSE trading days the deanfi-workers `deanfi-actions-backstop` Worker dispatches the evening workflows on time (ET): `market-data-close.yml` at 17:05, `options-whales.yml` at 17:10, `etf-fund-flows.yml` (`mode=full`), `earnings-calendar.yml` and `earnings-surprises.yml` at 20:00 and `stock-whales.yml` at 20:20. From 21:00 it dispatches `daily-news.yml` with `dispatch_combine=true` and `market_date=<session>` once those runs finish; it waits for them until 22:30, then dispatches anyway, and retries a failed daily-news run until 23:30. It finds that run by its title, `Daily News <session> (combine)` (the workflow's `run-name`). daily-news then dispatches deanfi-data combine-daily-snapshots.yml, which starts the website's Market Pulse article. From 22:00 to 23:30 the Worker also dispatches combine itself every 15 minutes when tonight's daily-news run succeeded but the session's public archive is still missing, unless a combine run is active or one created after that news run has failed. Morning recovery: on trading-day mornings the Worker dispatches combine at 04:30/05:30 ET when the public archive for the previous session is missing (HTTP 404) and no combine run is active and none created at or after 04:00 ET that morning has failed; it also re-runs daily-news at 04:00/04:45 ET first when needed. Friday's session is therefore recovered on Monday. The crons above are fallbacks; none that fires before 21:00 ET starts the article chain.
 
 `daily-news.yml` resolves its market date in a `resolve-market-date` job (`shared/market_sessions.py` `resolve_news_run`) before taking the `deanfi-data-repo` lock:
 
@@ -44,7 +44,7 @@ Set in **Settings → Secrets and variables → Actions**.
 
 | Secret | Used by |
 |---|---|
-| `DATA_REPO_TOKEN` | Every workflow: checks out and pushes to `deanfi-data`. `daily-news.yml` also uses it to dispatch combine-daily-snapshots.yml, so it needs Actions read/write on `deanfi-data`. |
+| `DATA_REPO_TOKEN` | Every workflow except `ci.yml`: checks out and pushes to `deanfi-data`. `daily-news.yml` also uses it to dispatch combine-daily-snapshots.yml, so it needs Actions read/write on `deanfi-data`. |
 | `FINNHUB_API_KEY` | `daily-news.yml`, `analyst-trends.yml`, `earnings-calendar.yml`, `earnings-surprises.yml`, `sp-growth.yml` |
 | `FRED_API_KEY` | `economy-indicators.yml`, `education-facts.yml` |
 | `ALPACA_API_KEY`, `ALPACA_API_SECRET` | `options-whales.yml`, `stock-whales.yml`, `support-resistence.yml` |
@@ -55,7 +55,7 @@ Set in **Settings → Secrets and variables → Actions**.
 
 Repository variable `MARKET_INTRADAY_CHAIN_DISABLED=true` stops the intraday handoff chain (see `scheduler/README.md`).
 
-An unset optional secret reaches the collector as an empty string, and the collector skips that source. yfinance needs no key. `GITHUB_TOKEN` is read-only on this repo except for the intraday timer job, which gets `actions: write` to dispatch the next run.
+An unset optional secret reaches the collector as an empty string, and the collector skips that source. yfinance needs no key. `GITHUB_TOKEN` is read-only on this repo except for the intraday `schedule-next` and `rescue-handoff` jobs, which get `actions: write` to dispatch the next run.
 
 ## Changing or adding a workflow
 

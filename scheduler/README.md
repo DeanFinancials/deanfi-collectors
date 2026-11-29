@@ -7,9 +7,10 @@ cron event. No external scheduler or additional secret is required.
 
 ## Operation
 
-- The timer continues across nights, weekends, and date boundaries. Cron remains
-  a recovery path if a chain fails or is cancelled; normal daily startup no
-  longer waits for a scheduled event.
+- The timer continues across nights, weekends, and date boundaries. Cron and
+  the deanfi-actions-backstop Worker's restart check (see `docs/workflows.md`)
+  are recovery paths if a chain fails or is cancelled; normal daily startup does
+  not wait for a scheduled event.
 - Handoffs set `collect_data=false` outside weekdays 08:00 to 17:00
   America/New_York. Those runs skip the entire collection job, including its
   runner, dependencies, API requests, and data-repository lock. Only the slim
@@ -43,7 +44,8 @@ cron event. No external scheduler or additional secret is required.
 Set the repository variable `MARKET_INTRADAY_CHAIN_DISABLED=true` to stop
 handoffs. Cron and manual collection remain available. Remove the variable or
 set it to `false`, then manually run `Market Data Collection (15-min)` on main
-to restart immediately. The next cron run also restarts it.
+to restart immediately. The next cron run or backstop Worker dispatch also
+restarts it.
 
 ## Limits and cost
 
@@ -51,7 +53,8 @@ GitHub still controls runner availability. The continuous timer removes normal
 daily cron dependence, but cannot guarantee execution during a GitHub outage.
 A timer failure leaves a visible
 failed job, and the rescue job continues the chain. Only if both fail does the
-chain wait for the next cron or manual run. Neither job blindly retries a
+chain wait for the backstop Worker's restart check, the next cron or a manual
+run. Neither job blindly retries a
 dispatch after an ambiguous network failure: each checks for a newer run first.
 
 The timer uses the standard ubuntu-slim runner. This repository is public, so

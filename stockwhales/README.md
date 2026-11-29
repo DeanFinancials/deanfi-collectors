@@ -43,6 +43,9 @@ python fetch_stock_whales.py --output-dir /path/to/output
 
 # Quiet mode (no progress output)
 python fetch_stock_whales.py --quiet
+
+# Session store directory (default stockwhales/sessions; the workflow passes its deanfi-data checkout)
+python fetch_stock_whales.py --store-dir sessions
 ```
 
 ## Configuration
@@ -51,7 +54,7 @@ See `config.yml` for all configurable parameters:
 
 ### Thresholds
 
-A trade qualifies as a "whale" when it is an ordinary trade and its **value** is at least the tier threshold. The tier `shares` fields in `config.yml` are not used for selection: a share count alone let sub-$1M trades of cheap stocks qualify.
+A trade qualifies as a "whale" when it is an ordinary trade and its **value** is at least the tier threshold. The tier `shares` fields in `config.yml` are not used for selection: a share count alone would let sub-$1M trades of cheap stocks qualify.
 
 Excluded prints (`session_store.EXCLUDED_CONDITIONS`): opening, reopening and closing auction prints and official open/close reports (`O Q 5 6 M 9`; the official reports repeat the auction print and an auction has no aggressor), average-price (`W B`), derivatively priced (`4`), contingent and qualified contingent (`7 V`), prior reference price (`P`), cash/next-day/seller settlement (`C N R`), price variation (`H`) and cross (`X`) trades. Trades Alpaca flags `u: canceled` or `u: incorrect` are dropped, and removed from the store if a copy was stored; a `u: corrected` trade replaces a stored copy with the same exchange and id. Alpaca sets the flag on the original row, and rows behind the cursor are not re-read, so a cancellation flagged after the trade was read is not seen. Duplicate reports of one trade are dropped by exchange and trade id.
 
@@ -63,6 +66,8 @@ Excluded prints (`session_store.EXCLUDED_CONDITIONS`): opening, reopening and cl
 | 4 | $10,000,000 |
 | 5 | $25,000,000 |
 | ... | Higher tiers |
+
+Every ticker uses these thresholds unadjusted: the `ticker_size.multipliers` in `config.yml` have no effect because `ticker_size.classifications` is not set, so every ticker is `mid` (1.0x).
 
 ### Tier Labels
 
@@ -156,25 +161,9 @@ Per-ticker whale trades with details:
 }
 ```
 
-## Dark Pool Analysis
+## Dark Pool Trades
 
-### What is a Dark Pool?
-
-Dark pools are private exchanges where institutional investors execute large block trades without revealing their orders to the public market. This minimizes market impact and allows large positions to be built or unwound discreetly.
-
-### Exchange Code D
-
-In Alpaca's data feed, Exchange code `D` indicates **FINRA ADF** (Alternative Display Facility), which is where dark pool / off-exchange trades are reported. These trades are typically:
-
-- **Institutional**: Large players like hedge funds, pension funds, mutual funds
-- **Block trades**: Larger than typical retail orders
-- **Meaningful**: Indicate significant positioning by sophisticated investors
-
-### Interpreting Dark Pool Sentiment
-
-- **High dark pool buy volume**: Institutional accumulation (bullish)
-- **High dark pool sell volume**: Institutional distribution (bearish)
-- **Dark pool % of whale volume**: How much institutional activity vs. retail/lit exchange
+In Alpaca's data feed, exchange code `D` is **FINRA ADF** (Alternative Display Facility), where dark pool / off-exchange trades are reported. The collector flags these trades `is_dark_pool: true`.
 
 ## Direction Inference (Lee-Ready Algorithm)
 
@@ -231,12 +220,6 @@ Direction Inference: /v2/stocks/{symbol}/quotes, last quote ≤10s before each s
        └─► stock_whale_trades.json (individual trades by ticker)
 ```
 
-## Related Collectors
-
-- **optionswhales**: Large options trades (OTM) with sweep detection
-- **majorindexes**: Market indices and breadth metrics
-- **analysttrends**: Analyst recommendations and revisions
-
 ## Troubleshooting
 
 ### No trades found
@@ -254,5 +237,5 @@ Direction Inference: /v2/stocks/{symbol}/quotes, last quote ≤10s before each s
 ### Missing tickers
 
 - Some tickers may not have trade data available
-- BRK.A is skipped (extremely high price, no liquid options)
+- BRK.A is skipped (extremely high price)
 - Tickers with share class notation (BRK-B → BRK.B) are converted automatically

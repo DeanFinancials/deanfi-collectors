@@ -4,11 +4,7 @@ Detects large OTM (Out of the Money) options trades ("whale trades") for S&P 500
 
 ## Overview
 
-This collector scans the entire S&P 500 for significant options activity, identifying institutional-sized trades that may indicate smart money positioning. The data is useful for:
-
-- **Sentiment analysis**: Understand whether big money is bullish or bearish on specific stocks/sectors
-- **Trade ideas**: Follow large institutional bets
-- **Market intelligence**: Identify unusual options activity before price moves
+This collector scans the entire S&P 500 for institutional-sized options trades.
 
 `options-whales.yml` runs this once each trading day after the close: the deanfi-actions-backstop Worker dispatches it at 17:10 ET, and its 21:15 UTC weekday cron is the fallback (see `docs/workflows.md`, Evening chain).
 
@@ -72,6 +68,8 @@ The following environment variables must be set:
 | `ALPACA_API_KEY` | Alpaca API Key ID |
 | `ALPACA_API_SECRET` | Alpaca API Secret Key |
 
+The Alpaca keys need options market data access; without it the collector finds no trades.
+
 ## Usage
 
 ### Full S&P 500 Scan
@@ -129,7 +127,7 @@ Premiums are compared in integer cents against the exact fractions 5/4 and 4/5, 
 Sweeps are detected when 3+ trades occur within 60 seconds on the same underlying. This often indicates an institution aggressively filling a large order across multiple exchanges/strikes.
 
 Sweep trades are:
-1. Listed in the `sweeps` section of the trades JSON
+1. Summarized in `sweeps_summary`: counts and premium totals in both output files, plus `top_sweeps` (top 10 by premium) in the trades JSON
 2. Flagged with `is_sweep: true` and `sweep_id` on individual trades
 
 ## API Rate Limiting
@@ -147,20 +145,3 @@ Stock prices come from one call per 100 tickers. Per ticker it makes 2+ contract
 
 ### Incomplete scans
 A ticker is incomplete when any of its requests still fails after retries, or the API repeats a page cursor; its partial data is never used. Trades are deduplicated per contract by all their fields (Alpaca option trades carry no id). The collector exits 1 and writes nothing, so the last good snapshot stays published, when more than `max_incomplete_pct` (1%) of tickers are incomplete or the `deadline_minutes` (75) deadline passes. Otherwise the incomplete tickers are left out and listed in `metadata.incomplete_tickers`. A complete scan with no qualifying trades still publishes.
-
-## Troubleshooting
-
-### "Missing API keys" error
-Ensure environment variables are set:
-```bash
-export ALPACA_API_KEY="your-key-id"
-export ALPACA_API_SECRET="your-secret-key"
-```
-
-### Rate limit errors
-The collector handles these automatically with retry logic. If persistent, check that only one instance is running.
-
-### No trades found
-- Check if market was open during lookback period
-- Verify API keys have options data access
-- Try with `--test` flag to verify connectivity

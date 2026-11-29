@@ -27,7 +27,7 @@ FRED-based export of U.S. consumer sentiment, spending, saving, and credit balan
 
 ## Output Structure
 
-- `_README`: Human-readable documentation (title, description, purposes, metric explanations, trading applications, notes).
+- `_README`: Human-readable documentation (title, description, purpose, metric explanations, trading applications, notes).
 - `metadata`: Generation timestamp, source, indicator list, lookback window, date range.
 - `current`: Latest date, overall grade, per-indicator values, percentiles, grades, trends, change metrics, interpretations.
 - `history`: Resampled historical series with `dates[]` and `values[]` per indicator.

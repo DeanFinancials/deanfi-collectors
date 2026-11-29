@@ -12,13 +12,6 @@ Unified collector that extracts annual (10-K) and quarterly (10-Q) financial dat
 6. Calculates **Year-over-Year growth rates**, **TTM metrics**, and **CAGR**
 7. Outputs both **sp100growth.json** and **sp500growth.json** from a single run
 
-## Efficiency
-
-This unified collector processes the full S&P 500 once and generates both output files:
-- No duplicate API calls for S&P 100 companies
-- Single pass through SEC EDGAR data
-- S&P 100 output is filtered from the full dataset
-
 ## Data Sources
 
 ### Primary Source
@@ -28,6 +21,7 @@ This unified collector processes the full S&P 500 once and generates both output
 1. **yfinance** (Yahoo Finance) - Free, no API key required
 2. **Alpha Vantage** - Requires `ALPHA_VANTAGE_API_KEY`
 3. **Finnhub As Reported** - Raw SEC XBRL data, excellent for banks/REITs (free)
+4. **FMP** - Requires `FMP_API_KEY` (used last)
 
 ### Quarterly Fallbacks (priority order)
 1. **yfinance** - Free quarterly financials
@@ -107,8 +101,11 @@ Both output files use the same format:
           "source": "sec"
         },
         "revenue_cagr_3yr": 0.024,
-        "eps_cagr_3yr": 0.019
-      }
+        "eps_cagr_3yr": 0.019,
+        "revenue_cagr_5yr": 0.081,
+        "eps_cagr_5yr": 0.152
+      },
+      "errors": []
     }
   }
 }
@@ -139,13 +136,18 @@ Both output files use the same format:
 Edit `config.yml` to customize:
 
 ```yaml
-user_agent: "YourEmail@example.com"
-years_to_fetch: 7
-quarters_to_fetch: 12
-yfinance_enabled: true
-finnhub_enabled: true
-alphavantage_enabled: true
+sec:
+  user_agent: "DeanFiCollectors/1.0 (support@deanfinancials.com)"
+years_to_fetch: 6
+quarters_to_fetch: 8
+yfinance: {enabled: true}
+alphavantage: {enabled: true}
+finnhub_as_reported: {enabled: true}
+finnhub: {enabled: true}
+fmp: {enabled: true}
 ```
+
+`concepts` lists the XBRL tags tried for revenue and diluted EPS; `output` sets the directory and JSON indent.
 
 ## Environment Variables
 
@@ -165,4 +167,4 @@ Alpha Vantage and FMP rate limits arrive as error bodies (`{"Note": ...}`, `{"In
 - Null values indicate insufficient data from all sources
 - Revenue figures are in USD (not scaled)
 - Fiscal year end dates vary by company
-- Processing ~500 companies takes approximately 15-20 minutes (the workflow timeout is 30)
+- Processing ~500 companies takes approximately 15-20 minutes (workflow timeout: `docs/workflows.md`)

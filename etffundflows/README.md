@@ -148,20 +148,20 @@ A configured segment or barometer ticker the source no longer has is listed in `
 
 ## Barometer
 
-A fixed set of familiar funds, all daily-covered in ETFIQ's coverage file on 2026-11-25. The collector re-checks coverage each run and moves any fund that loses it to `dropped`. Each is chosen for being the fund readers already follow for its exposure:
+A fixed set of familiar funds that ETFIQ's coverage file lists as daily-covered. The collector re-checks coverage each run and moves any fund that loses it to `dropped`. Each is chosen for being the fund readers already follow for its exposure:
 
 | Group | Funds | Why |
 |---|---|---|
 | U.S. core | SPY, IVV, QQQ, IWM, DIA, RSP | The S&P 500, Nasdaq-100, Russell 2000, Dow and equal-weight S&P funds most quoted in flow stories. IVV and SPY stand in for VOO, which is monthly-only. |
 | Growth and value | IWF, IWD | Russell 1000 growth and value, the standard large-cap style pair. |
-| Sectors | XLK, XLF, XLE, XLV, XLI, XLY, XLP, XLU, XLB, XLRE, XLC, SOXX | All eleven Select Sector SPDRs, plus SOXX for semiconductors (SMH was `spans-sessions` on 2026-11-25). |
+| Sectors | XLK, XLF, XLE, XLV, XLI, XLY, XLP, XLU, XLB, XLRE, XLC, SOXX | All eleven Select Sector SPDRs, plus SOXX for semiconductors (SMH is not used because its ETFIQ flows span sessions). |
 | International | EFA, IEFA, EEM, IEMG | Developed and emerging markets, two widely held funds each. VXUS and VEA are monthly-only. |
 | Bonds | SGOV, SHY, IEF, TLT, AGG, LQD, HYG | The Treasury curve from bills to 20+ years, the aggregate index (in place of BND) and investment-grade and high-yield credit. |
 | Precious metals | GLD, IAU, SLV | The gold and silver funds behind most commodity flow headlines. |
-| Spot crypto | IBIT, ETHA, BITB | The spot bitcoin and ether funds ETFIQ covers daily (BITB had no row in the 2026-11-25 edition and then shows `not_in_edition`). HODL is daily-covered but not listed. |
-| Leveraged | TQQQ, SOXL | The largest leveraged funds, read as a retail-sentiment gauge. TQQQ was `spans-sessions` on 2026-11-25. |
+| Spot crypto | IBIT, ETHA, BITB | The spot bitcoin and ether funds ETFIQ covers daily. HODL is daily-covered but not listed. |
+| Leveraged | TQQQ, SOXL | The largest leveraged funds, read as a retail-sentiment gauge. |
 
-Not daily-covered on 2026-11-25, so not in the barometer: VOO, VTI, BND, VXUS, VEA, VUG, VTV, VIG, VGT, VNQ (Vanguard, monthly only) and FBTC, GBTC, ARKB, BTC, BRRR, FETH, ETHE (crypto). `proxies` in `config.yml` labels the stand-ins.
+Not daily-covered, so not in the barometer: VOO, VTI, BND, VXUS, VEA, VUG, VTV, VIG, VGT, VNQ (Vanguard, monthly only) and FBTC, GBTC, ARKB, BTC, BRRR, FETH, ETHE (crypto). `proxies` in `config.yml` labels the stand-ins.
 
 ## Configuration
 
