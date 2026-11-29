@@ -40,7 +40,7 @@ Exceptions:
 - `analyst-trends.yml` and `support-resistence.yml` run at a fixed New York time year-round: both UTC crons fire, and a `dst-gate` job (`scripts/ny_hour_gate.py`) passes only the run scheduled for the intended local hour, judged by the cron that fired so late starts still count. The other run skips the publish job and succeeds without touching deanfi-data or the lock. Manual runs always proceed.
 - `ci.yml` only runs the test suites (push and pull request, read-only token); it never checks out or writes deanfi-data.
 
-Failure isolation differs by workflow. Economy and similar multi-script workflows mark collector steps `continue-on-error: true` and copy with `2>/dev/null || true`, so one failed source still publishes the rest. The market-data workflows run breadth, index and mean-reversion steps with `set -euo pipefail` (any failure aborts the publish); only implied volatility is best-effort, and its freshness entry moves only when at least one IV script wrote output in that run.
+Failure isolation differs by workflow. Economy and similar multi-script workflows mark collector steps `continue-on-error: true` and copy with `2>/dev/null || true`, so one failed source still publishes the rest. `sp-growth.yml` likewise publishes whatever a failed fetch wrote, then fails the job, so the schedule gate does not count the run as covering the session. The market-data workflows run breadth, index and mean-reversion steps with `set -euo pipefail` (any failure aborts the publish); only implied volatility is best-effort, and its freshness entry moves only when at least one IV script wrote output in that run.
 
 ## Concurrency
 

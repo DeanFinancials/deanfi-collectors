@@ -33,6 +33,7 @@ GATED = {
     "earnings-calendar.yml": (["45 3 * * 2-6"], "19:55", "fetch-and-publish"),
     "earnings-surprises.yml": (["5 4 * * 2-6"], "19:55", "fetch-and-publish"),
     "daily-news.yml": (["35 4 * * 2-6"], "20:55", "fetch-and-publish"),
+    "sp-growth.yml": (["40 21 * * 1-5"], "17:00", "fetch-and-publish"),
 }
 
 
@@ -387,3 +388,16 @@ def test_dispatch_inputs_and_schedule_defaults_are_unchanged():
     options = _doc("options-whales.yml")[True]["workflow_dispatch"]["inputs"]
     assert options["lookback_days"]["default"] == "5" and options["test_mode"]["default"] is False
     assert [e["cron"] for e in _doc("stock-whales.yml")[True]["schedule"]] == ["20 13-22 * * 1-5", "30 1 * * 2-6"]
+
+
+def test_sp_growth_failed_fetch_fails_the_run_after_publishing():
+    # The gate treats a success as covering the session, so a failed fetch must fail the run.
+    steps = _doc("sp-growth.yml")["jobs"]["fetch-and-publish"]["steps"]
+    names = [s["name"] for s in steps]
+    fetch = steps[names.index("Fetch S&P growth metrics")]
+    assert fetch["id"] == "fetch" and fetch["continue-on-error"] is True
+    final = steps[-1]
+    assert names.index("Commit and push") < len(steps) - 1
+    assert final["if"] == "steps.fetch.outcome == 'failure'"
+    assert "exit 1" in final["run"] and "::error::" in final["run"]
+    assert "continue-on-error" not in final

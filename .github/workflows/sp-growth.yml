@@ -2,9 +2,10 @@ name: S&P Growth Collection
 
 on:
   schedule:
-    # Weekday evenings after the US close: 21:40 UTC Mon-Fri = 4:40pm EST / 5:40pm EDT.
-    # GitHub starts scheduled runs hours late (see docs/workflows.md); this slot leaves
-    # over 17 hours before the website freshness probe's 15:00 UTC due time the next day.
+    # The deanfi-actions-backstop Worker dispatches this workflow at 17:30 ET on NYSE
+    # trading days. This cron (21:40 UTC Mon-Fri = 4:40pm EST / 5:40pm EDT) is a backup
+    # that the schedule-gate job skips when that session's run already succeeded; GitHub
+    # starts it hours late (docs/workflows.md, Evening chain).
     # The collector reads filed fundamentals (SEC EDGAR plus fallbacks), not session prices,
     # so it has no session-date logic.
     - cron: '40 21 * * 1-5'
@@ -34,7 +35,58 @@ permissions:
   contents: read
 
 jobs:
+  # Backup-cron gate (scripts/schedule_gate.py, docs/workflows.md Evening chain): a
+  # scheduled run of a listed cron skips collection when a run created after 17:00 ET
+  # on the session it backs up already succeeded. Other events always run. Takes no lock.
+  schedule-gate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      # Fails open: anything but an explicit "false" from the gate runs the job.
+      run: ${{ steps.gate.outputs.run == 'false' && 'false' || 'true' }}
+    steps:
+      - name: Checkout collectors repo
+        if: github.event_name == 'schedule'
+        continue-on-error: true
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Python
+        if: github.event_name == 'schedule'
+        continue-on-error: true
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
+        with:
+          python-version: '3.11'
+          cache: 'pip'
+
+      # Only what scripts/schedule_gate.py imports (shared/__init__.py also needs
+      # pandas and requests), at the versions requirements.txt pins.
+      - name: Install gate dependencies
+        if: github.event_name == 'schedule'
+        continue-on-error: true
+        run: pip install $(grep -E '^(pandas|requests|pandas_market_calendars)>=' requirements.txt)
+
+      - name: Skip if a successful run covered this session
+        id: gate
+        if: github.event_name == 'schedule'
+        continue-on-error: true
+        env:
+          EVENT_SCHEDULE: ${{ github.event.schedule }}
+          GH_TOKEN: ${{ github.token }}
+        run: >-
+          python3 scripts/schedule_gate.py --workflow sp-growth.yml
+          --cron '40 21 * * 1-5'
+          --after 17:00
+
   fetch-and-publish:
+    needs: schedule-gate
+    # Runs unless the gate said "false": a failed, timed-out or cancelled gate job
+    # still lets the backup collect; a cancelled workflow stops here.
+    if: ${{ !cancelled() && needs.schedule-gate.outputs.run != 'false' }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
 
@@ -65,6 +117,7 @@ jobs:
         run: pip install -r requirements.txt
       
       - name: Fetch S&P growth metrics
+        id: fetch
         continue-on-error: true
         # Inputs arrive as data through env, never interpolated into the script.
         env:
@@ -142,3 +195,12 @@ jobs:
             git push
             echo "✅ Data pushed to repository"
           fi
+
+      # Publish whatever the fetch produced, then fail: the schedule gate treats a
+      # successful run as covering the session, so a failed fetch must not succeed
+      # or it would stop the backup cron from collecting.
+      - name: Fail if the fetch failed
+        if: steps.fetch.outcome == 'failure'
+        run: |
+          echo "::error::S&P growth fetch failed; published any partial output"
+          exit 1
