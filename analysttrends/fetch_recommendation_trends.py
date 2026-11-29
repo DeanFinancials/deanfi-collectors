@@ -21,10 +21,13 @@ from collections import OrderedDict
 sys.path.insert(0, str(Path(__file__).parent.parent))
 from shared.spx_universe import get_spx_tickers
 from shared.redact import redact_secrets
+from shared.fetch_guard import assert_enough_succeeded
 
 
 class RecommendationTrendsFetcher:
     """Fetches recommendation trends data from Finnhub API."""
+    
+    MAX_429_RETRIES = 3
     
     def __init__(self, api_key: str, base_url: str = "https://finnhub.io/api/v1"):
         """
@@ -62,16 +65,20 @@ class RecommendationTrendsFetcher:
         # Small delay between requests to avoid bursts
         time.sleep(0.2)
     
-    def fetch_recommendation_trends(self, symbol: str, debug: bool = False) -> Optional[List[Dict]]:
+    def fetch_recommendation_trends(self, symbol: str, debug: bool = False,
+                                    retries_429: int = 0) -> Optional[List[Dict]]:
         """
         Fetch recommendation trends data for a symbol.
         
         Args:
             symbol: Stock ticker symbol
             debug: Print debug information
+            retries_429: Rate-limit retries already made for this symbol
             
         Returns:
-            List of recommendation trend dicts or None if error/no data
+            List of recommendation trend dicts (empty when Finnhub has no
+            recommendations for the symbol), or None when the call failed
+            (HTTP error, exception or malformed body)
         """
         self._rate_limit()
         
@@ -94,20 +101,24 @@ class RecommendationTrendsFetcher:
             
             # Handle rate limit before raising for status
             if response.status_code == 429:
+                if retries_429 >= self.MAX_429_RETRIES:
+                    print(f"❌ Still rate limited for {symbol} after {retries_429} retries", file=sys.stderr)
+                    return None
                 print(f"⚠️  Rate limit hit (429) for {symbol}. Waiting 60 seconds...", file=sys.stderr)
                 time.sleep(60)
                 self.request_count = 0
                 self.minute_start = time.time()
-                return self.fetch_recommendation_trends(symbol, debug)
+                return self.fetch_recommendation_trends(symbol, debug, retries_429 + 1)
             
             response.raise_for_status()
             data = response.json()
             
-            # Check if we got valid data
-            if not data or len(data) == 0:
-                if debug:
-                    print(f"  ⚠️  No data returned for {symbol}", file=sys.stderr)
+            if not isinstance(data, list) or not all(isinstance(p, dict) for p in data):
+                print(f"❌ Unexpected response body for {symbol}", file=sys.stderr)
                 return None
+            
+            if not data and debug:
+                print(f"  ⚠️  No data returned for {symbol}", file=sys.stderr)
             
             return data
             
@@ -117,7 +128,7 @@ class RecommendationTrendsFetcher:
         except requests.exceptions.RequestException as e:
             print(f"❌ Error fetching {symbol}: {redact_secrets(e)}", file=sys.stderr)
             return None
-        except json.JSONDecodeError as e:
+        except ValueError as e:  # json.JSONDecodeError and requests' JSON errors subclass ValueError
             print(f"❌ JSON decode error for {symbol}: {e}", file=sys.stderr)
             return None
 
@@ -169,7 +180,13 @@ def main():
         
         data = fetcher.fetch_recommendation_trends(ticker, debug=False)
         
-        if data is not None:
+        if data is None:
+            results[ticker] = {
+                "note": "No recommendation data available for this ticker"
+            }
+            error_count += 1
+            print(f"  ❌ Fetch failed for {ticker}", file=sys.stderr)
+        elif data:
             # Keep only the latest N periods
             limited_data = data[:num_periods] if len(data) > num_periods else data
             results[ticker] = limited_data
@@ -181,6 +198,13 @@ def main():
             }
             no_data_count += 1
             print(f"  ⚠️  No data for {ticker}", file=sys.stderr)
+    
+    # A 200 response with an empty list is a successful call; only failed calls count against the guard.
+    assert_enough_succeeded(
+        success_count + no_data_count,
+        total,
+        label="analyst recommendation trends",
+    )
     
     # Compile final output
     output = OrderedDict()

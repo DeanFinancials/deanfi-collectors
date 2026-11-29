@@ -7,7 +7,7 @@ Single entry point for coding agents in `deanfi-collectors`. This file is the ta
 - Python 3.11 data collectors, one directory per data domain (a config.yml plus `fetch_*.py` scripts), with shared helpers in `shared/`.
 - Each GitHub Actions workflow in `.github/workflows/` runs collectors and commits their JSON to the sibling repo deanfi-data, the source of truth for website dashboard data.
 - Sources: Yahoo Finance (yfinance), FRED, Finnhub, Alpaca, SEC EDGAR, ETFIQ, Treasury, BLS, BEA, RSS, Google Search Console, plus optional Alpha Vantage and FMP fallbacks (per collector: `docs/collectors.md`).
-- Intraday market data runs every 15 minutes on weekdays, 8:00am–5:00pm ET, through a self-dispatching chain (`scheduler/`); the evening workflows are dispatched on time by a Cloudflare Worker on trading days, and their weekday crons run as well (`docs/workflows.md`); everything else is cron.
+- Intraday market data runs every 15 minutes on weekdays, 8:00am–5:00pm ET, through a self-dispatching chain (`scheduler/`); the evening workflows are dispatched on time by a Cloudflare Worker on trading days, and their weekday crons (except stock-whales') are backups that skip when a successful run already covered the session (`docs/workflows.md`); everything else is cron, which GitHub starts hours late.
 - The deanfi-workers `deanfi-actions-backstop` Cloudflare Worker restarts a broken chain. Its GitHub token expires **2027-11-21**; if that date is within 30 days or past, tell the user (rotation steps are in that Worker's README in the deanfi-workers repo).
 - Tests: pytest under `tests/` (plus `dailynews/tests/`) and a Node test for the scheduler.
 
@@ -38,7 +38,7 @@ Break these only when the task explicitly changes them.
 
 | Doc | Read when |
 |-----|-----------|
-| `docs/architecture.md` | You change a workflow's steps, the commit/publish path, caching, the yfinance guards or validators, or debug stale data on the website. |
+| `docs/architecture.md` | You change a workflow's steps, the commit/publish path, caching, the fetch guards or validators, or debug stale data on the website. |
 | `docs/collectors.md` | You need which collector produces which deanfi-data path, its source, the `shared/` modules, or how to run one locally. |
 | `docs/workflows.md` | You change a schedule, timeout, secret or trigger, or add a workflow. |
 | `docs/context.md` | You meet a domain term (section, freshness, Market Pulse Input, catalyst, handoff). |

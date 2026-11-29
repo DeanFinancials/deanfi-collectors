@@ -8,24 +8,30 @@ these strings against the workflows; it cannot check the Worker times.
 """
 
 # market-data-intraday.yml (15-minute chain, scripts/check_market_collection.py
-# window) plus market-data-close.yml (Worker 17:05 ET, and its 21:20 UTC cron).
+# window) plus market-data-close.yml (Worker 17:05 ET, and its 21:20 UTC backup cron, which
+# skips when a run already covered the session: scripts/schedule_gate.py).
 # Used by the major-indexes, meanreversion and implied-volatility writers.
 MARKET_DATA = (
     "Every 15 minutes on weekdays, 8:00am-5:00pm ET, plus post-close runs: "
-    "~5:05pm ET on NYSE trading days, and Mon-Fri at 4:20pm EST / 5:20pm EDT (cron)"
+    "~5:05pm ET on NYSE trading days, and a backup cron Mon-Fri at 4:20pm EST / 5:20pm EDT "
+    "that skips when that session's run already succeeded"
 )
 
-# earnings-calendar.yml: Worker 20:00 ET on trading days, plus its 03:45 UTC cron.
+# earnings-calendar.yml: Worker 20:00 ET on trading days, plus its 03:45 UTC backup cron
+# (skipped when the 20:00 ET run already succeeded).
 EARNINGS_CALENDAR = (
     "Trading-day evenings (~8:00pm ET), "
-    "plus a cron run Mon-Fri at 10:45pm EST / 11:45pm EDT"
+    "plus a backup cron run Mon-Fri at 10:45pm EST / 11:45pm EDT "
+    "that skips when the evening run already succeeded"
 )
 
-# options-whales.yml: 21:15 UTC cron. The Worker's 17:10 ET slot skips if a run is
+# options-whales.yml: 21:15 UTC backup cron (skipped when a run created after
+# 17:00 ET already covered the session). The Worker's 17:10 ET slot skips if a run is
 # active or started in the past hour, its 17:15 ET retry if one is active or started
 # in the past 30 min, so a recent cron run can suppress one or both slots.
 OPTIONS_WHALES = (
-    "Mon-Fri at 4:15pm EST / 5:15pm EDT (cron), plus a Worker run on NYSE trading days "
+    "Mon-Fri at 4:15pm EST / 5:15pm EDT (backup cron, skipped when that session's run "
+    "already succeeded), plus a Worker run on NYSE trading days "
     "at ~5:10pm ET (retry ~5:15pm ET; skipped when a recent run exists)"
 )
 

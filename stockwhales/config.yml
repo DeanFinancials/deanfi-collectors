@@ -8,8 +8,9 @@
 # Data Collection Settings
 # ------------------------
 collection:
-  # NYSE sessions in the published view. Each session is read forward by the hourly runs
-  # (plus two evening runs after 8pm ET) and kept in the session store (stockwhales/session_store.py,
+  # NYSE sessions in the published view. Each session is read forward by the hourly crons
+  # and the 01:30 UTC cron (GitHub starts both hours late) and the Worker's 20:20 ET
+  # trading-day run, and kept in the session store (stockwhales/session_store.py,
   # published to deanfi-data stock-whales/sessions/). The view holds every complete
   # session plus the newest one while it is still being read, once at least one ticker
   # has recorded progress in it.

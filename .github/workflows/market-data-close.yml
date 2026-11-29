@@ -22,7 +22,58 @@ permissions:
   contents: read
 
 jobs:
+  # Backup-cron gate (scripts/schedule_gate.py, docs/workflows.md Evening chain): a
+  # scheduled run of a listed cron skips collection when a run created after 17:00 ET
+  # on the session it backs up already succeeded. Other events always run. Takes no lock.
+  schedule-gate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      # Fails open: anything but an explicit "false" from the gate runs the job.
+      run: ${{ steps.gate.outputs.run == 'false' && 'false' || 'true' }}
+    steps:
+      - name: Checkout collectors repo
+        if: github.event_name == 'schedule'
+        continue-on-error: true
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Python
+        if: github.event_name == 'schedule'
+        continue-on-error: true
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
+        with:
+          python-version: '3.11'
+          cache: 'pip'
+
+      # Only what scripts/schedule_gate.py imports (shared/__init__.py also needs
+      # pandas and requests), at the versions requirements.txt pins.
+      - name: Install gate dependencies
+        if: github.event_name == 'schedule'
+        continue-on-error: true
+        run: pip install $(grep -E '^(pandas|requests|pandas_market_calendars)>=' requirements.txt)
+
+      - name: Skip if a successful run covered this session
+        id: gate
+        if: github.event_name == 'schedule'
+        continue-on-error: true
+        env:
+          EVENT_SCHEDULE: ${{ github.event.schedule }}
+          GH_TOKEN: ${{ github.token }}
+        run: >-
+          python3 scripts/schedule_gate.py --workflow market-data-close.yml
+          --cron '20 21 * * 1-5'
+          --after 17:00
+
   fetch-and-publish:
+    needs: schedule-gate
+    # Runs unless the gate said "false": a failed, timed-out or cancelled gate job
+    # still lets the backup collect; a cancelled workflow stops here.
+    if: ${{ !cancelled() && needs.schedule-gate.outputs.run != 'false' }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
 
@@ -179,7 +230,14 @@ jobs:
           now = datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
           fp = Path('data-cache/data_freshness.json')
           data = json.loads(fp.read_text()) if fp.exists() else {'sections': {}}
-          for section in ('advance-decline', 'major-indexes', 'meanreversion', 'implied-volatility'):
+          sections = ['advance-decline', 'major-indexes', 'meanreversion']
+          # IV scripts are best effort and write nothing when they refuse. impliedvol/*.json
+          # is gitignored, so a file here was produced by this run.
+          if any(Path('impliedvol').glob('*.json')):
+              sections.append('implied-volatility')
+          else:
+              print('No implied-volatility output this run; keeping its freshness')
+          for section in sections:
               data.setdefault('sections', {})[section] = {'last_updated': now}
           fp.write_text(json.dumps(data, indent=2) + '\n')
           PY

@@ -4,20 +4,20 @@ GitHub Actions in `.github/workflows/` run every collector and publish to `deanf
 
 ## Inventory
 
-Cron is UTC. ET equivalents drift by an hour with daylight saving time unless noted; GitHub often starts scheduled runs late. Rows marked DST-gated list both UTC crons and run once at the stated New York time year-round (see `docs/architecture.md`).
+Cron is UTC. ET equivalents drift by an hour with daylight saving time unless noted. The Due (ET) column is when a cron is due, not when it runs: GitHub starts this repo's scheduled runs 5–12 hours late, typically about 5 hours for crons due 21:00–22:30 UTC and 8–10 hours for those due 02:00–10:00 UTC, and about 96% of the intraday 15-minute fires produce no run at all. The self-dispatching chain (`scheduler/README.md`) covers intraday collection and the Worker covers the evening chain (below), so those workflows' crons are backups. Rows marked DST-gated list both UTC crons and run once at the stated New York time year-round (see `docs/architecture.md`).
 
-| Workflow | Cron (UTC) | Roughly (ET) | Timeout (min) | Publishes |
+| Workflow | Cron (UTC) | Due (ET); runs start hours later | Timeout (min) | Publishes |
 |---|---|---|---|---|
 | `market-data-intraday.yml` | `7,22,37,52 8-21 * * 1-5` plus self-dispatched handoffs and the deanfi-workers `deanfi-actions-backstop` restart check (every 15 min, weekdays 12:00–21:45 UTC) | every 15 min, weekdays 08:00–17:00 ET (DST-safe) | 12 (+15 timer job, +10 rescue job) | advance-decline, major-indexes, meanreversion, implied-volatility |
-| `market-data-close.yml` | `20 21 * * 1-5` | 4:20pm EST / 5:20pm EDT | 15 | same four sections, after the close |
+| `market-data-close.yml` | `20 21 * * 1-5` | 4:20pm EST / 5:20pm EDT | 15 gate + 15 | same four sections, after the close |
 | `economy-indicators.yml` | `0 14 * * 1-5`, `0 17 * * 1-5` | 9am & 12pm EST / 10am & 1pm EDT | 10 | economy-breadth, consumer-credit, housing-affordability |
-| `etf-fund-flows.yml` | `0 1 * * 2-6`, `30 3 * * *` | 9pm and 11:30pm EDT / 8pm and 10:30pm EST; the 03:30 UTC run also catches weekend and late ETFIQ editions | 15 | etf-fund-flows |
-| `daily-news.yml` | `35 4 * * 2-6` | 11:35pm EST Mon–Fri / 12:35am EDT Tue–Sat (see Evening chain) | 5 resolve + 15 | daily-news, then dispatches deanfi-data combine-daily-snapshots.yml (dispatched runs only with `dispatch_combine`) |
-| `analyst-trends.yml` | `0 2 * * 2-6`, `0 3 * * 2-6` | weeknights 10pm ET (DST-gated) | 5 gate + 10 | analyst-trends |
-| `earnings-calendar.yml` | `45 3 * * 2-6` | weeknights | 20 | earnings-calendar |
-| `earnings-surprises.yml` | `5 4 * * 2-6` | weeknights | 20 | earnings-surprises |
+| `etf-fund-flows.yml` | `0 1 * * 2-6`, `30 3 * * *` | 9pm and 11:30pm EDT / 8pm and 10:30pm EST; the 03:30 UTC run also catches weekend and late ETFIQ editions | 15 gate + 15 | etf-fund-flows |
+| `daily-news.yml` | `35 4 * * 2-6` | 11:35pm EST Mon–Fri / 12:35am EDT Tue–Sat (see Evening chain) | 5 resolve, 15 gate + 15 | daily-news, then dispatches deanfi-data combine-daily-snapshots.yml (dispatched runs only with `dispatch_combine`) |
+| `analyst-trends.yml` | `0 2 * * 2-6`, `0 3 * * 2-6` | weeknights 10pm ET (DST-gated) | 5 gate + 15 | analyst-trends |
+| `earnings-calendar.yml` | `45 3 * * 2-6` | 10:45pm EST / 11:45pm EDT weeknights | 15 gate + 20 | earnings-calendar |
+| `earnings-surprises.yml` | `5 4 * * 2-6` | 11:05pm EST / 12:05am EDT weeknights | 15 gate + 20 | earnings-surprises |
 | `sp-growth.yml` | `15 4 * * 2-6` | weeknights | 30 | sp100growth, sp500growth |
-| `options-whales.yml` | `15 21 * * 1-5` | weekdays after the close (4:15pm EST / 5:15pm EDT), queued behind any stock-whales scan, before the combine | 90 collect + 5 publish | options-whales |
+| `options-whales.yml` | `15 21 * * 1-5` | weekdays after the close (4:15pm EST / 5:15pm EDT); the collect job queues behind any stock-whales scan | 15 gate + 90 collect + 5 publish | options-whales |
 | `stock-whales.yml` | `20 13-22 * * 1-5`, `30 1 * * 2-6` | hourly, 8:20am–5:20pm EST / 9:20am–6:20pm EDT, plus 8:30pm EST / 9:30pm EDT | 40 collect + 5 publish | stock-whales (summary, trades, `sessions/` store) |
 | `support-resistence.yml` | `0 9 * * 1-5`, `0 10 * * 1-5` | weekdays 5am ET (DST-gated) | 5 gate + 15 | supportresistence |
 | `education-facts.yml` | `0 4 * * 4` | weekly, Wed night | 15 | education/facts.json |
@@ -26,7 +26,26 @@ Cron is UTC. ET equivalents drift by an hour with daylight saving time unless no
 
 ### Evening chain
 
-On NYSE trading days the deanfi-workers `deanfi-actions-backstop` Worker dispatches the evening workflows on time (ET): `market-data-close.yml` at 17:05, `options-whales.yml` at 17:10, `etf-fund-flows.yml` (`mode=full`), `earnings-calendar.yml` and `earnings-surprises.yml` at 20:00 and `stock-whales.yml` at 20:20. The `options-whales.yml` 17:10 slot skips when a run is active or was created in the past hour, and its 17:15 retry when one is active or was created in the past 30 minutes, so a recent cron run can suppress one or both slots. From 21:00 it dispatches `daily-news.yml` with `dispatch_combine=true` and `market_date=<session>` once those runs finish; it waits for them until 22:30, then dispatches anyway, and retries a failed daily-news run until 23:30. It finds that run by its title, `Daily News <session> (combine)` (the workflow's `run-name`). daily-news then dispatches deanfi-data combine-daily-snapshots.yml, which starts the website's Market Pulse article. From 22:00 to 23:30 the Worker also dispatches combine itself every 15 minutes when tonight's daily-news run succeeded but the session's public archive is still missing, unless a combine run is active or one created after that news run has failed. Morning recovery: on trading-day mornings the Worker dispatches combine at 04:30/05:30 ET when the public archive for the previous session is missing (HTTP 404) and no combine run is active and none created at or after 04:00 ET that morning has failed; it also re-runs daily-news at 04:00/04:45 ET first when needed. Friday's session is therefore recovered on Monday. The crons above also run on weekdays whether or not the Worker ran, holidays included, and collect and publish, though a publish step can skip output that is not newer (etf-fund-flows edition, options-whales snapshot, stock-whales session store); a scheduled daily-news run skips holiday nights; none that fires before 21:00 ET starts the article chain.
+On NYSE trading days the deanfi-workers `deanfi-actions-backstop` Worker dispatches the evening workflows on time (ET): `market-data-close.yml` at 17:05, `options-whales.yml` at 17:10, `etf-fund-flows.yml` (`mode=full`), `earnings-calendar.yml` and `earnings-surprises.yml` at 20:00 and `stock-whales.yml` at 20:20. The `options-whales.yml` 17:10 slot skips when a run is active or was created in the past hour, and its 17:15 retry when one is active or was created in the past 30 minutes, so a recent cron run can suppress one or both slots. From 21:00 it dispatches `daily-news.yml` with `dispatch_combine=true` and `market_date=<session>` once those runs finish; it waits for them until 22:30, then dispatches anyway, and retries a failed daily-news run until 23:30. It finds that run by its title, `Daily News <session> (combine)` (the workflow's `run-name`). daily-news then dispatches deanfi-data combine-daily-snapshots.yml, which starts the website's Market Pulse article. From 22:00 to 23:30 the Worker also dispatches combine itself every 15 minutes when tonight's daily-news run succeeded but the session's public archive is still missing, unless a combine run is active or one created after that news run has failed. Morning recovery: on trading-day mornings the Worker dispatches combine at 04:30/05:30 ET when the public archive for the previous session is missing (HTTP 404) and no combine run is active and none created at or after 04:00 ET that morning has failed; it also re-runs daily-news at 04:00/04:45 ET first when needed. Friday's session is therefore recovered on Monday. The crons of these workflows except stock-whales are backups for the Worker. Each gated workflow first runs a `schedule-gate` job (`scripts/schedule_gate.py`; no lock, `actions: read`); if that job fails, times out or is cancelled, the collect job still runs, and only a cancelled workflow stops it. A scheduled run of a gated cron skips its collect job, and succeeds without touching deanfi-data, when a run of the same workflow created at or after the boundary below (New York time, on the session the cron backs up: the last NYSE session closed when the cron was due) concluded `success`, whatever its event. While an earlier run created after that boundary is still queued or running, the gate waits up to 10 minutes for it, then runs if it is still unresolved. The gate never skips other events, a cron due on a night that follows no new session (weekends, holidays), or a run whose run list it cannot read, so a Worker outage or expired token leaves the backup working.
+
+| Workflow | Gated cron | Counts runs created from (ET, session date) |
+|---|---|---|
+| `market-data-close.yml` | `20 21 * * 1-5` | 17:00 |
+| `options-whales.yml` | `15 21 * * 1-5` | 17:00 |
+| `etf-fund-flows.yml` | `0 1 * * 2-6` | 19:55 |
+| `earnings-calendar.yml` | `45 3 * * 2-6` | 19:55 |
+| `earnings-surprises.yml` | `5 4 * * 2-6` | 19:55 |
+| `daily-news.yml` | `35 4 * * 2-6` | 20:55 |
+
+Caveats of counting any successful run:
+
+- A successful manual run counts too, including an `etf-fund-flows.yml` `mode=test` run that published nothing, so one after the boundary also stops that night's backup cron.
+- A successful manual run with non-default inputs (for example an `options-whales.yml` custom `lookback_days`) also counts as covering the session.
+- etf-fund-flows: when the Worker's 20:00 ET run finds no new ETFIQ edition it still succeeds, so the gated 01:00 UTC backup skips; the ungated 03:30 UTC cron still picks the edition up.
+- market-data-close: a Worker run that succeeded with a stale bar also stops the backup; its "Verify recovered market date" step only requires a breadth date and prints the ET date, so it does not catch one.
+- Re-running a skipped scheduled run is gated again; use `workflow_dispatch` to force collection.
+
+Not gated: the etf-fund-flows daily 03:30 UTC cron (weekend and late ETFIQ editions) and every `stock-whales.yml` cron. A stock-whales run that is cut by its scan budget still succeeds and publishes partial progress (`stockwhales/README.md`) without covering the session, so its late hourly and 01:30 UTC crons are the catch-up runs that finish it. A late stock-whales run that is active in the 21:00–22:30 ET window delays the Worker's daily-news dispatch until it finishes. When a cron run collects, a publish step can still skip output that is not newer (etf-fund-flows edition, options-whales snapshot, stock-whales session store); a scheduled daily-news run skips holiday nights; none that fires before 21:00 ET starts the article chain.
 
 `daily-news.yml` resolves its market date in a `resolve-market-date` job (`shared/market_sessions.py` `resolve_news_run`) before taking the `deanfi-data-repo` lock:
 
@@ -36,7 +55,7 @@ On NYSE trading days the deanfi-workers `deanfi-actions-backstop` Worker dispatc
 
 The scheduled fallback does not dispatch combine when deanfi-data already holds a valid `dailycombined/market_pulse_input.json` for that session (`scripts/market_pulse_built.py`). It checks the git copy because this repo never reads R2, so if combine published to R2 but its commit failed, the fallback dispatches one redundant combine.
 
-All workflows except `ci.yml` also accept `workflow_dispatch`. Notable inputs: `sp-growth.yml` (`universe`: both, sp100-only, sp500-only), `etf-fund-flows.yml` (`mode`: test or full; only scheduled and `full` runs publish), `options-whales.yml` (`lookback_days`: 1–60 trading days; `test_mode`), `stock-whales.yml` (`test_mode`; test runs do not publish), `daily-news.yml` (`weekly_override` forces weekly-wrap mode, 5 catalysts; `dispatch_combine` also dispatches combine, for runs after the close; `market_date` pins the session, see Evening chain). Pushes that touch the market collectors, their guards or the workflow files also trigger `market-data-intraday.yml` and `market-data-close.yml`, both on main only (see each file's `push.paths`).
+All workflows except `ci.yml` also accept `workflow_dispatch`. Notable inputs: `sp-growth.yml` (`universe`: both, sp100-only, sp500-only), `etf-fund-flows.yml` (`mode`: test or full; only scheduled and `full` runs publish), `options-whales.yml` (`lookback_days`: 1–60 trading days; `test_mode`; test runs do not publish), `stock-whales.yml` (`test_mode`; test runs do not publish), `daily-news.yml` (`weekly_override` forces weekly-wrap mode, 5 catalysts; `dispatch_combine` also dispatches combine, for runs after the close; `market_date` pins the session, see Evening chain). Pushes that touch the market collectors, their guards or the workflow files also trigger `market-data-intraday.yml` and `market-data-close.yml`, both on main only (see each file's `push.paths`).
 
 ## Secrets and variables
 

@@ -4,7 +4,8 @@ on:
   schedule:
   # ETFIQ rebuilds its flow files nightly at an undocumented hour. The deanfi-actions-backstop
   # Worker also dispatches a full run at 20:00 ET on trading days, before daily-news
-  # starts deanfi-data's combine; these crons are fallbacks. The daily 03:30 run also
+  # starts deanfi-data's combine; the 01:00 cron is its backup, which the schedule-gate
+  # job skips when that run succeeded. The daily 03:30 run is not gated: it also
   # catches weekend and late editions. A run whose edition is not newer than the
   # published one writes nothing, so extra runs are harmless.
   - cron: '0 1 * * 2-6'
@@ -32,7 +33,59 @@ permissions:
   contents: read
 
 jobs:
+  # Backup-cron gate (scripts/schedule_gate.py, docs/workflows.md Evening chain): a
+  # scheduled run of a listed cron skips collection when a run created after 19:55 ET
+  # on the session it backs up already succeeded. Other events always run. Takes no lock.
+  schedule-gate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      # Fails open: anything but an explicit "false" from the gate runs the job.
+      run: ${{ steps.gate.outputs.run == 'false' && 'false' || 'true' }}
+    # The daily 03:30 UTC cron is not gated: its steps are skipped and it runs.
+    steps:
+      - name: Checkout collectors repo
+        if: github.event_name == 'schedule' && github.event.schedule != '30 3 * * *'
+        continue-on-error: true
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Python
+        if: github.event_name == 'schedule' && github.event.schedule != '30 3 * * *'
+        continue-on-error: true
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
+        with:
+          python-version: '3.11'
+          cache: 'pip'
+
+      # Only what scripts/schedule_gate.py imports (shared/__init__.py also needs
+      # pandas and requests), at the versions requirements.txt pins.
+      - name: Install gate dependencies
+        if: github.event_name == 'schedule' && github.event.schedule != '30 3 * * *'
+        continue-on-error: true
+        run: pip install $(grep -E '^(pandas|requests|pandas_market_calendars)>=' requirements.txt)
+
+      - name: Skip if a successful run covered this session
+        id: gate
+        if: github.event_name == 'schedule' && github.event.schedule != '30 3 * * *'
+        continue-on-error: true
+        env:
+          EVENT_SCHEDULE: ${{ github.event.schedule }}
+          GH_TOKEN: ${{ github.token }}
+        run: >-
+          python3 scripts/schedule_gate.py --workflow etf-fund-flows.yml
+          --cron '0 1 * * 2-6'
+          --after 19:55
+
   fetch-and-publish:
+    needs: schedule-gate
+    # Runs unless the gate said "false": a failed, timed-out or cancelled gate job
+    # still lets the backup collect; a cancelled workflow stops here.
+    if: ${{ !cancelled() && needs.schedule-gate.outputs.run != 'false' }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
 

@@ -23,6 +23,7 @@ Docs:
 from __future__ import annotations
 
 import argparse
+import sys
 import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -43,6 +44,9 @@ from utils import (
     utc_now_iso,
     write_json,
 )
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+from shared.fetch_guard import assert_enough_succeeded  # noqa: E402
 
 
 # =============================================================================
@@ -90,6 +94,7 @@ class AlpacaBarsClient:
     """Client for Alpaca Market Data Bars API."""
 
     BASE_URL = "https://data.alpaca.markets"
+    MAX_429_RETRIES = 3
 
     def __init__(self, api_key: str, api_secret: str, rate_limiter: RateLimiter, timeout_seconds: int) -> None:
         self.rate_limiter = rate_limiter
@@ -101,22 +106,33 @@ class AlpacaBarsClient:
         }
 
     def _request(self, endpoint: str, params: Dict[str, Any]) -> Optional[Dict[str, Any]]:
-        self.rate_limiter.wait_if_needed()
+        """Return the decoded JSON body, or None on failure (HTTP error, exception,
+        undecodable body, or still rate-limited after MAX_429_RETRIES retries)."""
         url = f"{self.BASE_URL}{endpoint}"
-        try:
-            response = requests.get(url, headers=self.headers, params=params, timeout=self.timeout_seconds)
-            if response.status_code == 200:
-                return response.json()
-            if response.status_code == 429:
-                print("Rate limited, waiting 5s...")
-                time.sleep(5)
-                return self._request(endpoint, params)
+        retries = 0
+        while True:
+            self.rate_limiter.wait_if_needed()
+            try:
+                response = requests.get(url, headers=self.headers, params=params, timeout=self.timeout_seconds)
+                if response.status_code == 200:
+                    return response.json()
+                if response.status_code == 429:
+                    if retries >= self.MAX_429_RETRIES:
+                        print(f"Still rate limited after {retries} retries; giving up")
+                        return None
+                    retries += 1
+                    print("Rate limited, waiting 5s...")
+                    time.sleep(5)
+                    continue
 
-            print(f"API error {response.status_code}: {response.text[:200]}")
-            return None
-        except requests.exceptions.RequestException as e:
-            print(f"Request error: {e}")
-            return None
+                print(f"API error {response.status_code}: {response.text[:200]}")
+                return None
+            except requests.exceptions.RequestException as e:
+                print(f"Request error: {e}")
+                return None
+            except ValueError as e:  # undecodable 200 body
+                print(f"Invalid JSON body: {e}")
+                return None
 
 
 def build_readme_section() -> Dict[str, Any]:
@@ -306,6 +322,10 @@ def build_history_series(
     return out
 
 
+class BarsFetchError(RuntimeError):
+    """A bars request failed (HTTP error, exception or malformed body)."""
+
+
 def fetch_daily_bars(
     client: AlpacaBarsClient,
     *,
@@ -317,6 +337,13 @@ def fetch_daily_bars(
     adjustment: str,
     limit: int,
 ) -> Dict[str, List[Dict[str, Any]]]:
+    """Fetch daily bars for every symbol.
+
+    Raises BarsFetchError when any page fails: pages are ordered by symbol, so a
+    partial result could hold a truncated (stale) series for one symbol.
+    A page must carry a "bars" object; Alpaca's empty result is {"bars": {}}, which
+    leaves every symbol's list empty.
+    """
     all_bars: Dict[str, List[Dict[str, Any]]] = {s: [] for s in symbols}
     page_token: Optional[str] = None
 
@@ -336,10 +363,12 @@ def fetch_daily_bars(
             params["page_token"] = page_token
 
         payload = client._request("/v2/stocks/bars", params)
-        if not payload:
-            break
+        if not isinstance(payload, dict):
+            raise BarsFetchError("bars request failed or returned an unexpected body")
 
-        bars_by_symbol = payload.get("bars") or {}
+        bars_by_symbol = payload.get("bars")
+        if not isinstance(bars_by_symbol, dict):
+            raise BarsFetchError("bars response has a missing or unexpected 'bars' field")
         for symbol, bars in bars_by_symbol.items():
             if symbol in all_bars and isinstance(bars, list):
                 all_bars[symbol].extend(bars)
@@ -421,16 +450,24 @@ def main() -> int:
     # Note: headers kept for parity with previous version; client uses same auth internally.
     _ = headers
 
-    bars = fetch_daily_bars(
-        client,
-        symbols=tickers,
-        timeframe=timeframe,
-        start=start_dt,
-        end=end_dt,
-        feed=feed,
-        adjustment=adjustment,
-        limit=max_bars_limit,
-    )
+    # One paginated request covers every ticker, so a failed request fails them all.
+    # A successful response with no bars for a ticker is not a failure.
+    try:
+        bars = fetch_daily_bars(
+            client,
+            symbols=tickers,
+            timeframe=timeframe,
+            start=start_dt,
+            end=end_dt,
+            feed=feed,
+            adjustment=adjustment,
+            limit=max_bars_limit,
+        )
+        fetched = len(tickers)
+    except BarsFetchError as e:
+        print(f"Bars fetch failed: {e}")
+        bars, fetched = {}, 0
+    assert_enough_succeeded(fetched, len(tickers), label="support/resistence")
 
     data: Dict[str, Any] = {}
     errors: Dict[str, str] = {}

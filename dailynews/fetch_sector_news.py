@@ -11,13 +11,17 @@ Strategy:
 Output: dailynews/sector_news.json
 Runtime: ~1-2 minutes (60 API calls/minute limit)
 """
+import sys
 import yaml
 import json
 from pathlib import Path
 from datetime import datetime
 from collections import defaultdict
 
-from finnhub_client import FinnhubClient, get_date_range
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+from shared.fetch_guard import assert_enough_succeeded  # noqa: E402
+
+from finnhub_client import FinnhubClient, get_date_range  # noqa: E402
 
 
 # GICS Sector mapping with top 5 stocks per sector
@@ -95,6 +99,13 @@ def fetch_sector_news(
     
     # Fetch news for all tickers
     ticker_news = client.get_company_news_batch(all_tickers, from_date, to_date)
+    
+    # A 200 response with no articles is a successful call; only failed calls count against the guard.
+    assert_enough_succeeded(
+        len(all_tickers) - len(client.last_batch_failures),
+        len(all_tickers),
+        label="sector news",
+    )
     
     # Define source priority (1 = highest)
     source_priority = {

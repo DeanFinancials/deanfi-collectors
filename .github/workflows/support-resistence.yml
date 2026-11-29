@@ -72,8 +72,10 @@ jobs:
       - name: Install dependencies
         run: pip install -r requirements.txt
 
+      # Exits 1 without writing when the Alpaca bars request failed (shared/fetch_guard.py),
+      # which stops the job before anything is copied or data_freshness.json changes.
       - name: Fetch support / resistence levels
-        continue-on-error: true
+        id: fetch
         run: |
           cd supportresistence
           echo "📈 Starting support/resistence collection..."
@@ -82,8 +84,9 @@ jobs:
 
       - name: Copy output to data repo
         run: |
+          set -euo pipefail
           mkdir -p data-cache/supportresistence
-          cp supportresistence/*.json data-cache/supportresistence/ 2>/dev/null || true
+          cp supportresistence/support_resistence.json data-cache/supportresistence/
           echo "📦 Output files:"
           ls -la data-cache/supportresistence/
 
@@ -137,11 +140,15 @@ jobs:
 
       - name: Summary
         if: always()
+        env:
+          FETCH_OUTCOME: ${{ steps.fetch.outcome }}
         run: |
           echo "## 📈 Support / Resistence Collection Summary" >> $GITHUB_STEP_SUMMARY
           echo "" >> $GITHUB_STEP_SUMMARY
 
-          if [ -f "data-cache/supportresistence/support_resistence.json" ]; then
+          if [ "$FETCH_OUTCOME" != "success" ]; then
+            echo "⚠️ Fetch ${FETCH_OUTCOME:-not run}: fetch refused or failed; published file unchanged" >> $GITHUB_STEP_SUMMARY
+          elif [ -f "data-cache/supportresistence/support_resistence.json" ]; then
             echo "- **Generated**: $(date -u +'%Y-%m-%d %H:%M UTC')" >> $GITHUB_STEP_SUMMARY
             TICKERS=$(python3 -c "import json; d=json.load(open('data-cache/supportresistence/support_resistence.json')); print(d.get('metadata',{}).get('tickers_count','N/A'))")
             WITH_DATA=$(python3 -c "import json; d=json.load(open('data-cache/supportresistence/support_resistence.json')); print(d.get('metadata',{}).get('symbols_with_data','N/A'))")

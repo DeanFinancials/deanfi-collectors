@@ -43,6 +43,7 @@ SCRIPTS = [
     ("majorindexes/fetch_commodities.py",    r"\bsave_json\(",  2),
     ("impliedvol/fetch_vix_options.py",      r"\bjson\.dump\(", 1),
     ("impliedvol/fetch_major_indices_iv.py", r"\bjson\.dump\(", 1),
+    ("impliedvol/fetch_sector_etfs_iv.py",   r"\bjson\.dump\(", 1),
     ("meanreversion/fetch_price_vs_ma.py",   r"\bsave_json\(",  2),
     ("meanreversion/fetch_ma_spreads.py",    r"\bsave_json\(",  2),
     ("majorindexes/fetch_currency.py",       r"\bsave_json\(",  2),

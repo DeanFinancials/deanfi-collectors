@@ -2,6 +2,8 @@ name: Earnings Surprises Collection
 
 on:
   schedule:
+    # Backup of the deanfi-actions-backstop Worker's 20:00 ET trading-day dispatch (the
+    # schedule-gate job skips it when that run succeeded).
     # Stagger after earnings-calendar.yml so the shared deanfi-data writer queue is less contended.
     # GitHub Actions cron uses UTC; 04:05 UTC maps to:
     #   - 11:05pm EST (standard time roughly Nov-Mar)
@@ -20,7 +22,58 @@ permissions:
   contents: read
 
 jobs:
+  # Backup-cron gate (scripts/schedule_gate.py, docs/workflows.md Evening chain): a
+  # scheduled run of a listed cron skips collection when a run created after 19:55 ET
+  # on the session it backs up already succeeded. Other events always run. Takes no lock.
+  schedule-gate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      # Fails open: anything but an explicit "false" from the gate runs the job.
+      run: ${{ steps.gate.outputs.run == 'false' && 'false' || 'true' }}
+    steps:
+      - name: Checkout collectors repo
+        if: github.event_name == 'schedule'
+        continue-on-error: true
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Python
+        if: github.event_name == 'schedule'
+        continue-on-error: true
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
+        with:
+          python-version: '3.11'
+          cache: 'pip'
+
+      # Only what scripts/schedule_gate.py imports (shared/__init__.py also needs
+      # pandas and requests), at the versions requirements.txt pins.
+      - name: Install gate dependencies
+        if: github.event_name == 'schedule'
+        continue-on-error: true
+        run: pip install $(grep -E '^(pandas|requests|pandas_market_calendars)>=' requirements.txt)
+
+      - name: Skip if a successful run covered this session
+        id: gate
+        if: github.event_name == 'schedule'
+        continue-on-error: true
+        env:
+          EVENT_SCHEDULE: ${{ github.event.schedule }}
+          GH_TOKEN: ${{ github.token }}
+        run: >-
+          python3 scripts/schedule_gate.py --workflow earnings-surprises.yml
+          --cron '5 4 * * 2-6'
+          --after 19:55
+
   fetch-and-publish:
+    needs: schedule-gate
+    # Runs unless the gate said "false": a failed, timed-out or cancelled gate job
+    # still lets the backup collect; a cancelled workflow stops here.
+    if: ${{ !cancelled() && needs.schedule-gate.outputs.run != 'false' }}
     runs-on: ubuntu-latest
     timeout-minutes: 20
 

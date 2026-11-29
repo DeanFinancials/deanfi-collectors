@@ -20,6 +20,8 @@ from shared.redact import redact_secrets  # noqa: E402
 class FinnhubClient:
     """Client for interacting with Finnhub API."""
     
+    MAX_429_RETRIES = 3
+    
     def __init__(self, api_key: str, base_url: str = "https://finnhub.io/api/v1"):
         """
         Initialize Finnhub client.
@@ -35,6 +37,8 @@ class FinnhubClient:
         self.request_count = 0
         self.minute_start = time.time()
         self.max_calls_per_minute = 60  # Finnhub limit: 60 calls/minute
+        # Symbols whose request failed in the last get_company_news_batch call.
+        self.last_batch_failures: List[str] = []
         
     def _rate_limit(self):
         """Implement rate limiting to stay under 60 API calls/minute."""
@@ -57,13 +61,15 @@ class FinnhubClient:
         self.request_count += 1
         self.last_request_time = time.time()
     
-    def _make_request(self, endpoint: str, params: Dict = None) -> Dict:
+    def _make_request(self, endpoint: str, params: Dict = None, retries_429: int = 0) -> Dict:
         """
         Make API request with rate limiting and error handling.
         
         Args:
             endpoint: API endpoint (e.g., '/news')
             params: Query parameters
+            retries_429: Rate-limit retries already made; after MAX_429_RETRIES
+                the HTTPError is raised
             
         Returns:
             JSON response as dict
@@ -82,10 +88,10 @@ class FinnhubClient:
             response.raise_for_status()
             return response.json()
         except requests.exceptions.HTTPError as e:
-            if response.status_code == 429:
+            if response.status_code == 429 and retries_429 < self.MAX_429_RETRIES:
                 print(f"Rate limit exceeded. Waiting 1 second...", file=sys.stderr)
                 time.sleep(1)
-                return self._make_request(endpoint, params)  # Retry
+                return self._make_request(endpoint, params, retries_429 + 1)  # Retry
             else:
                 print(f"HTTP Error: {redact_secrets(e)}", file=sys.stderr)
                 print(f"Response: {redact_secrets(response.text)}", file=sys.stderr)
@@ -128,7 +134,9 @@ class FinnhubClient:
         print(f"✓ Retrieved {len(news)} market news articles", file=sys.stderr)
         return news
     
-    def get_company_news(self, symbol: str, from_date: str, to_date: str) -> List[Dict]:
+    def get_company_news(
+        self, symbol: str, from_date: str, to_date: str, raise_errors: bool = False
+    ) -> List[Dict]:
         """
         Get company news for a specific ticker.
         
@@ -136,9 +144,12 @@ class FinnhubClient:
             symbol: Company ticker symbol (e.g., 'AAPL')
             from_date: Start date in YYYY-MM-DD format
             to_date: End date in YYYY-MM-DD format
+            raise_errors: Re-raise a failed call (HTTP error, exception or
+                non-list body) instead of returning [] (default: False)
             
         Returns:
-            List of news articles for the company
+            List of news articles for the company ([] when there is none,
+            and also on failure unless raise_errors is set)
             
         Example response item:
             {
@@ -161,11 +172,15 @@ class FinnhubClient:
         
         try:
             news = self._make_request('/company-news', params)
+            if not isinstance(news, list):
+                raise ValueError(f"unexpected response body ({type(news).__name__})")
             if news:
                 print(f"  {symbol}: {len(news)} articles", file=sys.stderr)
             return news
         except Exception as e:
             print(f"  {symbol}: Error - {redact_secrets(e)}", file=sys.stderr)
+            if raise_errors:
+                raise
             return []
     
     def get_company_news_batch(
@@ -185,14 +200,21 @@ class FinnhubClient:
             verbose: Print progress (default: True)
             
         Returns:
-            Dict mapping ticker -> list of news articles
+            Dict mapping ticker -> list of news articles. Tickers with no news
+            or a failed request are left out; the failed ones are listed in
+            self.last_batch_failures.
         """
         if verbose:
             print(f"\nFetching company news for {len(symbols)} tickers...", file=sys.stderr)
         
         results = {}
+        self.last_batch_failures = []
         for symbol in symbols:
-            news = self.get_company_news(symbol, from_date, to_date)
+            try:
+                news = self.get_company_news(symbol, from_date, to_date, raise_errors=True)
+            except Exception:
+                self.last_batch_failures.append(symbol)
+                continue
             if news:  # Only include tickers with news
                 results[symbol] = news
         

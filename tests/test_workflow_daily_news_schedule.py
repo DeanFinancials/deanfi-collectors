@@ -64,8 +64,11 @@ def test_market_date_is_resolved_outside_the_data_queue_and_gates_collection():
     assert '--requested "$REQUESTED_MARKET_DATE" --output "$GITHUB_OUTPUT"' in step["run"]
 
     publish = WORKFLOW["jobs"]["fetch-and-publish"]
-    assert publish["needs"] == "resolve-market-date"
-    assert publish["if"] == "needs.resolve-market-date.outputs.skip != 'true'"
+    assert publish["needs"] == ["resolve-market-date", "schedule-gate"]
+    assert publish["if"] == (
+        "${{ !cancelled() && needs.resolve-market-date.result == 'success'"
+        " && needs.resolve-market-date.outputs.skip != 'true' && needs.schedule-gate.outputs.run != 'false' }}"
+    )
     assert publish["env"]["MARKET_DATE"] == "${{ needs.resolve-market-date.outputs.market_date }}"
 
 

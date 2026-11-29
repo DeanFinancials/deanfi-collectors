@@ -194,7 +194,14 @@ jobs:
           now = datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
           fp = Path('data-cache/data_freshness.json')
           data = json.loads(fp.read_text()) if fp.exists() else {'sections': {}}
-          for section in ('advance-decline', 'major-indexes', 'meanreversion', 'implied-volatility'):
+          sections = ['advance-decline', 'major-indexes', 'meanreversion']
+          # IV scripts are best effort and write nothing when they refuse. impliedvol/*.json
+          # is gitignored, so a file here was produced by this run.
+          if any(Path('impliedvol').glob('*.json')):
+              sections.append('implied-volatility')
+          else:
+              print('No implied-volatility output this run; keeping its freshness')
+          for section in sections:
               data.setdefault('sections', {})[section] = {'last_updated': now}
           fp.write_text(json.dumps(data, indent=2) + '\n')
           PY

@@ -22,6 +22,7 @@ ET = ZoneInfo('America/New_York')
 
 sys.path.insert(0, str(Path(__file__).parent.parent))
 from shared import update_schedules
+from shared.fetch_guard import assert_enough_succeeded
 
 from utils import (
     get_option_snapshot,
@@ -161,6 +162,11 @@ def main():
     
     # Save snapshot
     snapshot_path = Path(__file__).parent / OUTPUT_CONFIG['snapshot']
+    assert_enough_succeeded(
+        successful=len(snapshot_data['data']),
+        total=len(SECTOR_ETFS),
+        label="sector_etfs_iv snapshot",
+    )
     with open(snapshot_path, 'w') as f:
         json.dump(snapshot_data, f, indent=2, default=serialize_for_json)
     print(f"\n✅ Snapshot saved: {snapshot_path}")

@@ -76,7 +76,8 @@ def run_fetcher(fetcher_info: dict) -> dict:
             'error': None
         }
         
-    except Exception as e:
+    except (Exception, SystemExit) as e:
+        # SystemExit: the fetcher's zero-success guard refused to write; record it and run the rest.
         duration = time.time() - start_time
         
         print(f"\n❌ ERROR in {display_name}:")

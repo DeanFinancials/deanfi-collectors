@@ -2,19 +2,19 @@ name: Options Whale Trades Collection
 
 on:
   schedule:
-    # Runs every weekday at 4:15pm EST / 5:15pm EDT. On trading days the
-    # deanfi-actions-backstop Worker also dispatches it at 17:10 ET (retry 17:15 ET),
-    # skipped when a recent run exists (docs/workflows.md, Evening chain).
-    # The window is the last 5 completed sessions, and deanfi-data's combine
-    # (dispatched by daily-news from 21:00 ET) must see that day's session, so
-    # start early to leave margin for late cron starts.
+    # Due every weekday at 4:15pm EST / 5:15pm EDT, but GitHub starts it hours late
+    # (docs/workflows.md). On trading days the deanfi-actions-backstop Worker
+    # dispatches it on time at 17:10 ET (retry 17:15 ET), skipped when a recent run
+    # exists, so deanfi-data's combine (dispatched by daily-news from 21:00 ET) sees
+    # that day's session. This cron is the backup: the schedule-gate job skips it
+    # when a run created after 17:00 ET on its session already succeeded.
     # Alpaca's 200 requests/minute limit is shared with stock whales through the
     # alpaca-api concurrency group, which queues this behind any stock-whales scan.
     - cron: '15 21 * * 1-5'
   workflow_dispatch:
     inputs:
       test_mode:
-        description: 'Run in test mode (5 sample tickers only)'
+        description: 'Run in test mode (5 sample tickers only; nothing is published, results stay in the run artifact)'
         required: false
         default: false
         type: boolean
@@ -32,7 +32,58 @@ permissions:
   contents: read
 
 jobs:
+  # Backup-cron gate (scripts/schedule_gate.py, docs/workflows.md Evening chain): a
+  # scheduled run of a listed cron skips collection when a run created after 17:00 ET
+  # on the session it backs up already succeeded. Other events always run. Takes no lock.
+  schedule-gate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      # Fails open: anything but an explicit "false" from the gate runs the job.
+      run: ${{ steps.gate.outputs.run == 'false' && 'false' || 'true' }}
+    steps:
+      - name: Checkout collectors repo
+        if: github.event_name == 'schedule'
+        continue-on-error: true
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Python
+        if: github.event_name == 'schedule'
+        continue-on-error: true
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
+        with:
+          python-version: '3.11'
+          cache: 'pip'
+
+      # Only what scripts/schedule_gate.py imports (shared/__init__.py also needs
+      # pandas and requests), at the versions requirements.txt pins.
+      - name: Install gate dependencies
+        if: github.event_name == 'schedule'
+        continue-on-error: true
+        run: pip install $(grep -E '^(pandas|requests|pandas_market_calendars)>=' requirements.txt)
+
+      - name: Skip if a successful run covered this session
+        id: gate
+        if: github.event_name == 'schedule'
+        continue-on-error: true
+        env:
+          EVENT_SCHEDULE: ${{ github.event.schedule }}
+          GH_TOKEN: ${{ github.token }}
+        run: >-
+          python3 scripts/schedule_gate.py --workflow options-whales.yml
+          --cron '15 21 * * 1-5'
+          --after 17:00
+
   fetch-options-whales:
+    needs: schedule-gate
+    # Runs unless the gate said "false": a failed, timed-out or cancelled gate job
+    # still lets the backup collect; a cancelled workflow stops here.
+    if: ${{ !cancelled() && needs.schedule-gate.outputs.run != 'false' }}
     runs-on: ubuntu-latest
     # Slow API scans must not hold the shared data publication lock.
     # Full pagination needs ~7k-12k Alpaca requests at <=180/min.
@@ -104,6 +155,9 @@ jobs:
 
   publish-options-whales:
     needs: fetch-options-whales
+    # Test runs keep their results as the artifact only. Explicit result check: the
+    # implicit success() would also skip this when only the gate job failed.
+    if: ${{ !cancelled() && needs.fetch-options-whales.result == 'success' && inputs.test_mode != true }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     # Only the short publication job serializes with other data writers.

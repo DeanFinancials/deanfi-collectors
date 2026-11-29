@@ -44,7 +44,8 @@ jobs:
     needs: dst-gate
     if: needs.dst-gate.outputs.proceed == 'true'
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    # The fetch alone takes about 9 minutes (500 tickers at 58 Finnhub calls/minute).
+    timeout-minutes: 15
 
     # Queue all data collectors to prevent git conflicts when writing to deanfi-data repo
     concurrency:
@@ -72,14 +73,18 @@ jobs:
       - name: Install dependencies
         run: pip install -r requirements.txt
       
+      # Exits 1 without writing when every Finnhub call failed (shared/fetch_guard.py),
+      # which stops the job before anything is copied or data_freshness.json changes.
       - name: Fetch recommendation trends
-        continue-on-error: true
         run: |
           cd analysttrends
           python fetch_recommendation_trends.py
           echo "✅ Recommendation trends fetched"
 
+      # Best effort: a failed aggregation still publishes recommendation_trends.json
+      # and keeps the last published sector file.
       - name: Aggregate by sector
+        id: aggregate
         continue-on-error: true
         run: |
           cd analysttrends
@@ -87,11 +92,18 @@ jobs:
           echo "✅ Sector aggregation complete"
 
       - name: Copy to data repo
+        env:
+          AGGREGATE_OUTCOME: ${{ steps.aggregate.outcome }}
         run: |
+          set -euo pipefail
           mkdir -p data-cache/analyst-trends
-          cp analysttrends/recommendation_trends.json data-cache/analyst-trends/ 2>/dev/null || true
-          cp analysttrends/sector_recommendation_trends.json data-cache/analyst-trends/ 2>/dev/null || true
-          echo "✅ Files copied (missing outputs skipped)"
+          cp analysttrends/recommendation_trends.json data-cache/analyst-trends/
+          if [ "$AGGREGATE_OUTCOME" = "success" ]; then
+            cp analysttrends/sector_recommendation_trends.json data-cache/analyst-trends/
+          else
+            echo "⏭  Sector aggregation failed; keeping the published sector file"
+          fi
+          echo "✅ Files copied"
 
       - name: Update data freshness
         run: |

@@ -6,7 +6,7 @@ Detects large OTM (Out of the Money) options trades ("whale trades") for S&P 500
 
 This collector scans the entire S&P 500 for institutional-sized options trades.
 
-`options-whales.yml` runs this after the close on weekdays: its 21:15 UTC weekday cron fires at 4:15pm EST / 5:15pm EDT, and on NYSE trading days the deanfi-actions-backstop Worker also dispatches it at 17:10 ET (retry 17:15 ET), skipped when a recent run exists (see `docs/workflows.md`, Evening chain).
+`options-whales.yml` runs this after the close: on NYSE trading days the deanfi-actions-backstop Worker dispatches it at 17:10 ET (retry 17:15 ET), skipped when a recent run exists. Its 21:15 UTC weekday cron (due 4:15pm EST / 5:15pm EDT; GitHub starts it hours late) is a backup that skips when a run created after 17:00 ET on that session already succeeded (see `docs/workflows.md`, Evening chain).
 
 ## Features
 
@@ -81,6 +81,8 @@ python fetch_options_whales.py
 ```bash
 python fetch_options_whales.py --test
 ```
+
+A `test_mode` dispatch of `options-whales.yml` runs this and does not publish: its results stay in the run artifact.
 
 ### Custom Tickers
 ```bash
