@@ -2,6 +2,10 @@ name: Economy Indicators Collection
 
 on:
   schedule:
+    # The deanfi-actions-backstop Worker also dispatches this workflow at 10:00 and 13:00 ET on
+    # NYSE trading days, because GitHub starts these crons hours late or drops them. They stay
+    # ungated: they are due more than 16 hours after the close, past what scripts/schedule_gate.py
+    # maps to a session, and a duplicate run only re-reads FRED.
     - cron: '0 14 * * 1-5'   # ~8am ET (9am EST / 10am EDT — acceptable drift)
     - cron: '0 17 * * 1-5'   # ~noon ET (12pm EST / 1pm EDT — acceptable drift)
   workflow_dispatch:

@@ -4,6 +4,9 @@ on:
   schedule:
     # Weeknights at 10:00pm New York time so trends refresh before the next session.
     # Both UTC hours run (Tue-Sat UTC = Mon-Fri evening ET); the dst-gate job keeps the one that is 10pm today.
+    # The deanfi-actions-backstop Worker dispatches this workflow at 22:00 ET on NYSE trading
+    # days; these crons are backups that the schedule-gate job skips when that session's run
+    # already succeeded, because GitHub starts them hours late or drops them (docs/workflows.md).
     - cron: '0 2 * * 2-6'  # 10:00pm EDT
     - cron: '0 3 * * 2-6'  # 10:00pm EST
   workflow_dispatch:
@@ -40,9 +43,59 @@ jobs:
           EVENT_SCHEDULE: ${{ github.event.schedule }}
         run: python3 scripts/ny_hour_gate.py --local-hour 22
 
+  # Backup-cron gate (scripts/schedule_gate.py, docs/workflows.md Evening chain): a
+  # scheduled run of a listed cron skips collection when a run created after 17:00 ET
+  # on the session it backs up already succeeded. Other events always run. Takes no lock.
+  schedule-gate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      # Fails open: anything but an explicit "false" from the gate runs the job.
+      run: ${{ steps.gate.outputs.run == 'false' && 'false' || 'true' }}
+    steps:
+      - name: Checkout collectors repo
+        if: github.event_name == 'schedule'
+        continue-on-error: true
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Python
+        if: github.event_name == 'schedule'
+        continue-on-error: true
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
+        with:
+          python-version: '3.11'
+          cache: 'pip'
+
+      # Only what scripts/schedule_gate.py imports (shared/__init__.py also needs
+      # pandas and requests), at the versions requirements.txt pins.
+      - name: Install gate dependencies
+        if: github.event_name == 'schedule'
+        continue-on-error: true
+        run: pip install $(grep -E '^(pandas|requests|pandas_market_calendars)>=' requirements.txt)
+
+      - name: Skip if a successful run covered this session
+        id: gate
+        if: github.event_name == 'schedule'
+        continue-on-error: true
+        env:
+          EVENT_SCHEDULE: ${{ github.event.schedule }}
+          GH_TOKEN: ${{ github.token }}
+        run: >-
+          python3 scripts/schedule_gate.py --workflow analyst-trends.yml
+          --cron '0 2 * * 2-6'
+          --cron '0 3 * * 2-6'
+          --after 17:00
+
   fetch-and-publish:
-    needs: dst-gate
-    if: needs.dst-gate.outputs.proceed == 'true'
+    needs: [dst-gate, schedule-gate]
+    # Runs unless the gate said "false": a failed, timed-out or cancelled schedule-gate job
+    # still lets the backup collect; a cancelled workflow stops here.
+    if: ${{ !cancelled() && needs.dst-gate.result == 'success' && needs.dst-gate.outputs.proceed == 'true' && needs.schedule-gate.outputs.run != 'false' }}
     runs-on: ubuntu-latest
     # The fetch alone takes about 9 minutes (500 tickers at 58 Finnhub calls/minute).
     timeout-minutes: 15

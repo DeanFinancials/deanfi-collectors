@@ -34,6 +34,8 @@ GATED = {
     "earnings-surprises.yml": (["5 4 * * 2-6"], "19:55", "fetch-and-publish"),
     "daily-news.yml": (["35 4 * * 2-6"], "20:55", "fetch-and-publish"),
     "sp-growth.yml": (["40 21 * * 1-5"], "17:00", "fetch-and-publish"),
+    "analyst-trends.yml": (["0 2 * * 2-6", "0 3 * * 2-6"], "17:00", "fetch-and-publish"),
+    "support-resistence.yml": (["0 9 * * 1-5", "0 10 * * 1-5"], "17:00", "fetch-support-resistence"),
 }
 
 
@@ -365,7 +367,8 @@ def test_collect_job_fails_open_on_a_failed_gate_job_and_later_jobs_follow_it(na
     for job_name, job in jobs.items():
         condition = str(job.get("if", ""))
         assert "always()" not in condition, f"{name}: {job_name} would run after a workflow cancel"
-        if job_name in {"schedule-gate", "resolve-market-date"}:
+        # dst-gate (test_workflow_dst_gate.py) runs before the collect job and publishes nothing.
+        if job_name in {"schedule-gate", "resolve-market-date", "dst-gate"}:
             continue
         needs = _needs(job)
         assert job_name == collect or collect in needs, f"{name}: {job_name} must run after the collect job"
@@ -401,3 +404,30 @@ def test_sp_growth_failed_fetch_fails_the_run_after_publishing():
     assert final["if"] == "steps.fetch.outcome == 'failure'"
     assert "exit 1" in final["run"] and "::error::" in final["run"]
     assert "continue-on-error" not in final
+
+
+def _decide_for(name, schedule, runs, now):
+    crons, after, _ = GATED[name]
+    return gate.decide("schedule", schedule, crons, after, OWN_ID, lambda boundary: runs,
+                       now=lambda: now, sleep=lambda s: None)
+
+
+def test_analyst_trends_backup_skips_after_the_worker_22_00_run():
+    # Mon 2026-11-30 session (EST). Worker dispatch at 22:00 ET = 03:00 UTC Tue;
+    # the 03:00 UTC cron starts ~8 hours late.
+    worker = _run(999, datetime(2026, 12, 1, 3, 0, 5, tzinfo=UTC))
+    late_cron = datetime(2026, 12, 1, 11, 0, tzinfo=UTC)
+    assert _decide_for("analyst-trends.yml", "0 3 * * 2-6", [worker], late_cron).run is False
+    assert _decide_for("analyst-trends.yml", "0 3 * * 2-6", [], late_cron).run is True
+
+
+def test_support_resistance_backup_skips_after_the_worker_05_00_run():
+    # Tue 2026-12-01 05:00 EST = 10:00 UTC, 13 hours after Monday's close: still mapped
+    # to the Monday session, so the Worker's 05:00 run covers it.
+    worker = _run(999, datetime(2026, 12, 1, 10, 0, 5, tzinfo=UTC))
+    late_cron = datetime(2026, 12, 1, 22, 0, tzinfo=UTC)
+    assert _decide_for("support-resistence.yml", "0 10 * * 1-5", [worker], late_cron).run is False
+    # Monday's 05:00 cron follows Friday's session (61 hours earlier): never gated.
+    monday = datetime(2026, 11, 30, 22, 0, tzinfo=UTC)
+    monday_worker = _run(998, datetime(2026, 11, 30, 10, 0, 5, tzinfo=UTC))
+    assert _decide_for("support-resistence.yml", "0 10 * * 1-5", [monday_worker], monday).run is True

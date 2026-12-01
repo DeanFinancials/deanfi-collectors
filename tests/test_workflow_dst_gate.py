@@ -114,7 +114,9 @@ def test_exactly_one_run_per_scheduled_day_lands_on_the_local_hour(name):
 def test_publishing_jobs_wait_for_the_gate(name):
     doc, _, gate_name, _ = _gated(name)
     for job_name, job in doc["jobs"].items():
-        if job_name == gate_name:
+        # schedule-gate (test_workflow_schedule_gate.py) only reads the run list and
+        # publishes nothing; the collect job waits for both gates.
+        if job_name in {gate_name, "schedule-gate"}:
             continue
         needs = job.get("needs")
         needs = [needs] if isinstance(needs, str) else needs or []
