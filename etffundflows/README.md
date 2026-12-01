@@ -25,6 +25,8 @@ The run exits 1 before writing anything when:
 - ETFIQ's `latest.asOf` is more than 3 NYSE sessions behind the last completed session (`MAX_SOURCE_LAG_SESSIONS`; a grace for ETFIQ's own lag). This fires with `::error::` even when there is nothing new to write, so a frozen source cannot hide behind the no-change skip;
 - an output lacks an etfiq.com `source.url`, a `source.license_url` or a `source.as_of` equal to the edition, or holds NaN or infinity (the JSON writer refuses non-finite numbers; both files are serialized before either is written).
 
+When ETFIQ's files are out of step with each other, the run writes nothing and exits 0 with a `::warning::` while the published edition is at most 2 NYSE sessions behind the new one (`MAX_STALE_SESSIONS`), and exits 1 after that. This covers `aggregates.json`, `index.json` or `series.json` carrying a different `asOf` than `daily/latest.json`, and per-fund files that fall under 80% only because some still carry an older `asOf` (an issuer's shares data arriving late).
+
 A configured segment or barometer ticker the source no longer has is listed in `meta.warnings` (and logged as a workflow warning); a fund whose file failed has null windows and a null history entry.
 
 ## Dates and coverage

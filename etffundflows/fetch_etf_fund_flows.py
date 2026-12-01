@@ -952,6 +952,7 @@ def collect(client: EtfiqClient, cfg: dict, published: Optional[Path], out_dir: 
     if max_fund_files is not None:
         wanted = wanted[:max_fund_files]
     fund_files: Dict[str, dict] = {}
+    lagging: List[str] = []  # files whose only problem is an older asOf (ETFIQ still rebuilding them)
     for t in wanted:
         try:
             doc = client.get_json(f"funds/{t.lower()}.json")
@@ -963,7 +964,22 @@ def collect(client: EtfiqClient, cfg: dict, published: Optional[Path], out_dir: 
         if problem is None:
             fund_files[t] = doc
         else:
+            if isinstance(doc, dict) and isinstance(doc.get("asOf"), str) and doc["asOf"] < as_of:
+                lagging.append(t)
             print(f"⚠️  funds/{t.lower()}.json not used: {problem}", file=sys.stderr)
+    enough = MIN_FUND_FILE_SHARE * len(wanted)
+    if len(fund_files) < enough <= len(fund_files) + len(lagging):
+        # Like the companion-file check above: ETFIQ (or an issuer it reads) lags on some
+        # funds, and a later run picks up the full set. Fail once the published edition is stale.
+        msg = (f"only {len(fund_files)}/{len(wanted)} per-fund files match edition {as_of}; "
+               f"{len(lagging)} trail it ({', '.join(lagging)})")
+        behind = sessions_after(prev, as_of) if prev else None
+        if behind is None or behind > MAX_STALE_SESSIONS:
+            print(f"::error::{msg}; published edition {prev or 'none'} is "
+                  f"{behind if behind is not None else 'unknown'} sessions behind", file=sys.stderr)
+            raise SourceError(msg)
+        print(f"::warning::{msg}; nothing written")
+        return 0
     assert_enough_succeeded(len(fund_files), len(wanted), label="etf fund flows (ETFIQ fund files)")
     _require(len(fund_files) >= MIN_FUND_FILE_SHARE * len(wanted),
              f"only {len(fund_files)}/{len(wanted)} per-fund files loaded (need {MIN_FUND_FILE_SHARE:.0%})")

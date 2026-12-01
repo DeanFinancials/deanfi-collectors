@@ -564,6 +564,38 @@ def test_under_80_percent_of_fund_files_exits_nonzero(monkeypatch, tmp_path, doc
     assert code == 1 and unchanged
 
 
+def _lag_fund_files(docs, tickers, as_of="2026-11-24"):
+    for t in tickers:
+        doc = copy.deepcopy(docs.get(f"funds/{t}.json") or docs["funds/ibit.json"])
+        doc.update(ticker=t.upper(), asOf=as_of)
+        docs[f"funds/{t}.json"] = doc
+
+
+def test_lagging_fund_files_write_nothing_while_published_is_recent(tmp_path, docs, cfg, capsys):
+    _lag_fund_files(docs, ["spy", "ivv", "qqq"])  # 9 of 12 match: under 80%
+    out = tmp_path / "out"
+    pub = _published(tmp_path / "pub", "2026-11-23")  # 2 sessions behind 11-25
+    assert fff.collect(FakeClient(docs), cfg, pub, out) == 0
+    assert not out.exists() or snapshot(out) == {}
+    assert "::warning::" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("prev", ["2026-11-20", None], ids=["3-sessions-behind", "nothing-published"])
+def test_lagging_fund_files_fail_once_published_is_stale(tmp_path, docs, cfg, capsys, prev):
+    _lag_fund_files(docs, ["spy", "ivv", "qqq"])
+    pub = _published(tmp_path / "pub", prev) if prev else None
+    with pytest.raises(fff.SourceError):
+        fff.collect(FakeClient(docs), cfg, pub, tmp_path / "out")
+    assert "::error::" in capsys.readouterr().err
+
+
+def test_fund_files_from_a_newer_edition_do_not_count_as_lagging(tmp_path, docs, cfg):
+    _lag_fund_files(docs, ["spy", "ivv", "qqq"], as_of="2026-11-26")
+    pub = _published(tmp_path / "pub", "2026-11-23")
+    with pytest.raises(fff.SourceError, match="need 80%"):
+        fff.collect(FakeClient(docs), cfg, pub, tmp_path / "out")
+
+
 def test_one_fund_file_failing_still_publishes_with_null_history(tmp_path, docs, cfg):
     out = tmp_path / "out"
     client = FakeClient(docs, fail={"funds/ivv.json"})
