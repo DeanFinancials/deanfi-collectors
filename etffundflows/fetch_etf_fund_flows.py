@@ -20,12 +20,14 @@ without writing. Any fetch, parse or completeness failure exits 1 and writes
 nothing.
 
 Funds ETFIQ is late on are filled from State Street, then Yahoo Finance
-(fallback_sources.py, fallback_fill.py). A tracked fund still behind the edition
-after that fails the run: old figures are never published, labelled or not.
+(fallback_sources.py, fallback_fill.py). A fund still behind the edition after that
+is left out of the outputs, and the run fails if it is one the config requires (SPY):
+old figures are never published, labelled or not.
 """
 from __future__ import annotations
 
 import argparse
+import copy
 import json
 import math
 import re
@@ -567,8 +569,12 @@ def _is_round_trip(flow: Optional[float], rt: Optional[float], share: float) -> 
 
 
 def build_top_movers(aggregates: dict, rows_by_ticker: Dict[str, dict], count: int,
-                     rt_share: float = 0.5) -> dict:
-    """ETFIQ's top lists in ETFIQ's order (flow net of round trips), round-trip-dominated funds left out."""
+                     rt_share: float = 0.5, late: Iterable[str] = ()) -> dict:
+    """ETFIQ's top lists in ETFIQ's order (flow net of round trips), round-trip-dominated funds left out.
+
+    late funds are left out without a note: ETFIQ still ranks them on a week that stops short.
+    """
+    late = set(late)
     top = aggregates.get("top") or {}
     spans = aggregates.get("windows") or {}
     out = {}
@@ -579,6 +585,8 @@ def build_top_movers(aggregates: dict, rows_by_ticker: Dict[str, dict], count: i
             kept = []
             for e in lists.get(side) or []:
                 t = e.get("t")
+                if t in late:
+                    continue
                 r = rows_by_ticker.get(t) or {}
                 if _is_round_trip(e.get("flow"), e.get("heartbeat"), rt_share):
                     section["excluded"].append({"ticker": t, "side": side, "reason": "round_trip",
@@ -712,6 +720,21 @@ def barometer_selection(cfg: List[dict], index: dict) -> Tuple[List[dict], List[
     return kept, dropped
 
 
+def late_funds(index: dict, as_of: str) -> List[str]:
+    """Daily-covered funds whose newest reading is older than the edition."""
+    return sorted(t for t, v in (index.get("funds") or {}).items()
+                  if isinstance(v, dict) and v.get("coverage") == "daily" and (v.get("lastDaily") or as_of) < as_of)
+
+
+def without_funds(cfg: dict, tickers: Iterable[str]) -> dict:
+    """The config with those funds taken out of the barometer and crypto lists, so no output names them."""
+    out, gone = copy.deepcopy(cfg), set(tickers)
+    out["barometer"] = [b for b in out.get("barometer") or [] if b["ticker"] not in gone]
+    if out.get("crypto"):
+        out["crypto"]["tickers"] = [t for t in out["crypto"].get("tickers") or [] if t not in gone]
+    return out
+
+
 def wanted_fund_files(cfg: dict, index: dict) -> List[str]:
     """Daily-covered barometer and crypto tickers: the per-fund files a run fetches."""
     kept, _ = barometer_selection(cfg.get("barometer", []), index)
@@ -797,8 +820,8 @@ HISTORY_README = {
     "coverage_change": "Before coverage_change.capture_from only funds with issuer history files "
                        "(about 720-760) are counted; after it about 2,700-3,100. Weekly and monthly "
                        "'funds' show the count.",
-    "barometer": "Each barometer fund's recent daily flows (date, flow_usd); null where the fund's "
-                 "file could not be read this run.",
+    "barometer": "Each barometer fund's recent daily flows (date, flow_usd); a fund with no "
+                 "current reading is left out.",
     "licence": "ETFIQ-computed numbers, republished with attribution under https://etfiq.com/license/.",
     "fields_doc": "deanfi-collectors etffundflows/README.md",
 }
@@ -811,7 +834,8 @@ def _fallback_note(fallbacks: Optional[List[dict]]) -> str:
 
 def build_latest(latest: dict, aggregates: dict, index: dict, fund_files: Dict[str, dict],
                  cfg: dict, generated_at: str, order_date: str,
-                 warnings: Optional[List[str]] = None, fallbacks: Optional[List[dict]] = None) -> dict:
+                 warnings: Optional[List[str]] = None, fallbacks: Optional[List[dict]] = None,
+                 omitted: Iterable[str] = ()) -> dict:
     as_of = latest["asOf"]
     rows_by_ticker = {f["ticker"]: f for f in latest["funds"] if isinstance(f, dict) and f.get("ticker")}
     names = {t: r.get("name") for t, r in rows_by_ticker.items()}
@@ -840,13 +864,15 @@ def build_latest(latest: dict, aggregates: dict, index: dict, fund_files: Dict[s
                                       "index": index.get("schemaVersion")},
             "warnings": list(warnings or []),
             "fallbacks": list(fallbacks or []),
+            "omitted": sorted(omitted),
         },
         "headline": build_headline(latest, aggregates, order_date),
         "coverage": build_coverage(index, cfg.get("notable_issuers", [])),
         **build_groups(aggregates, index),
         "rotation": build_rotation(aggregates, cfg.get("rotation") or {}),
         "top_movers": build_top_movers(aggregates, rows_by_ticker, int(tm.get("count", 10)),
-                                       float(tm.get("round_trip_exclude_share", 0.5))),
+                                       float(tm.get("round_trip_exclude_share", 0.5)),
+                                       late_funds(index, as_of)),
         "signals": build_signals(aggregates, names),
         "barometer": build_barometer(kept, dropped, rows_by_ticker, fund_files, index, cfg.get("proxies")),
         "crypto": build_crypto(cfg.get("crypto") or {}, rows_by_ticker, fund_files, aggregates, index),
@@ -1002,6 +1028,7 @@ def fill_late_funds(sources: list, docs: Dict[str, dict], stale: Dict[str, dict]
                         "ticker": t, "name": stale[t].get("name"), "issuer": stale[t].get("issuer"),
                         "flowUsd": fills[t].flows[as_of], "roundTripUsd": None, "flowPctOfStartNetAssets": None,
                         "status": "ok", "why": None, "dataSource": source.name})
+                index["funds"][t]["lastDaily"] = as_of
         for t, doc in extended.items():
             fund_files[t] = doc
             stale.pop(t)
@@ -1009,12 +1036,11 @@ def fill_late_funds(sources: list, docs: Dict[str, dict], stale: Dict[str, dict]
 
 
 def check_current(cfg: dict, aggregates: dict, stale: Iterable[str], as_of: str, why: List[str]) -> None:
-    """The edition is current, or the run fails: no tracked fund behind it and enough of the market in the day."""
+    """Fail unless every required fund is current and enough of the market is in the one-day total."""
     rules = cfg.get("fallback") or {}
-    stale = sorted(stale)
+    needed = [t for t in rules.get("required_funds") or [] if t in set(stale)]
     detail = f" ({'; '.join(why)})" if why else ""
-    _require(len(stale) <= int(rules.get("max_stale_funds", 0)),
-             f"{', '.join(stale)} still behind edition {as_of} after every source{detail}")
+    _require(not needed, f"{', '.join(needed)} still behind edition {as_of} after every source{detail}")
     day = aggregates["net"]["1D"].get("flowAssetsPct")
     floor = float(rules.get("min_day_coverage_pct", 50))
     _require(_num(day) and day >= floor,
@@ -1027,7 +1053,7 @@ def collect(client: EtfiqClient, cfg: dict, published: Optional[Path], out_dir: 
     """Fetch, build and write. Returns 0 (written or nothing new); raises SourceError on failure.
 
     sources are the fallbacks for funds ETFIQ is late on, in order. allow_lagging is for unpublished
-    test output: it writes although funds are still behind the edition after them.
+    test output: it writes although a required fund is still behind the edition after them.
     """
     latest = client.get_json("daily/latest.json")
     validate_edition(latest)
@@ -1099,12 +1125,18 @@ def collect(client: EtfiqClient, cfg: dict, published: Optional[Path], out_dir: 
             raise
         print(f"::warning::{e}; writing test output anyway, a publishing run would not")
 
+    # Late funds are left out of the files rather than shown empty; the log and meta.omitted keep the record.
+    omitted = sorted([*stale, *broken])
+    if omitted:
+        print(f"::notice::left out of edition {as_of}: {', '.join(omitted)}" + (f" ({'; '.join(why)})" if why else ""))
+    cfg = without_funds(cfg, omitted)
+    wanted = [t for t in wanted if t not in omitted]
     warnings = source_warnings(aggregates, index, latest, cfg)
     for w in warnings:
         print(f"::warning::{w}")
     generated_at = _utc_now()
     latest_payload = build_latest(latest, aggregates, index, fund_files, cfg, generated_at, order_date,
-                                  warnings, fallbacks)
+                                  warnings, fallbacks, omitted)
     history_payload = build_history(series, aggregates, index, fund_files, cfg, generated_at, wanted, fallbacks)
 
     check_attribution("etf_flows_latest.json", latest_payload, as_of)
@@ -1121,7 +1153,7 @@ def collect(client: EtfiqClient, cfg: dict, published: Optional[Path], out_dir: 
     h = latest_payload["headline"]["windows"]
     print(f"✅ ETFIQ edition {as_of} (orders {order_date}): 1D {h['1D'].get('flow_usd')}, "
           f"1W {h['1W'].get('flow_usd')}, 1M {h['1M'].get('flow_usd')}; "
-          f"{len(fund_files)}/{len(wanted)} funds current; coverage {h['1D'].get('coverage_assets_pct')}%; "
+          f"{len(fund_files)} funds current, {len(omitted)} left out; coverage {h['1D'].get('coverage_assets_pct')}%; "
           f"fallbacks: {', '.join(f['source'] for f in fallbacks) or 'none needed'}; {client.requests} ETFIQ requests")
     for label, key, rows in (("day", "date", history_payload["daily"][-5:]),
                              ("week of", "week_start", history_payload["weekly"][-1:])):
@@ -1139,7 +1171,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                                         "than its meta.as_of is skipped")
     ap.add_argument("--max-fund-files", type=int, help="fetch at most this many per-fund files (testing)")
     ap.add_argument("--allow-lagging", action="store_true",
-                    help="write even when funds are still behind the edition (test output, never published)")
+                    help="write even when a required fund is behind or coverage is thin (test output, never published)")
     ap.add_argument("--disable-source", action="append", default=[], choices=["state_street", "yahoo"],
                     help="leave a fallback source out, to see what the run does without it")
     args = ap.parse_args(argv)

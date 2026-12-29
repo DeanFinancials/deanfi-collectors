@@ -233,7 +233,7 @@ def test_no_fallback_figures_leak_issuer_data(tmp_path, full, tracked):
 
 
 @pytest.mark.parametrize("sources, needle", [
-    ([], "SPY, XLK still behind"),
+    ([], "SPY still behind"),
     ([Street(down=True), Yahoo()], "HTTP 503"),
     ([Street(through=PREV), Yahoo()], "no 2026-11-25 reading"),
     ([Street(bump=50_000_000_000), Yahoo()], "does not reproduce ETFIQ"),
@@ -274,19 +274,15 @@ def test_yahoo_fills_a_fund_only_with_dated_counts_that_match_etfiq(tmp_path, fu
 
     # a count that never moves, like a month-end figure, does not reproduce ETFIQ's days
     frozen = [fs.Count(c.d, 1.0, SHARES * 1.5 if c.d >= PREV else c.shares) for c in good]
-    with pytest.raises(fff.SourceError, match="XLK"):
-        fff.collect(FakeClient(late), tracked, None, tmp_path / "bad", sources=[Yahoo({"XLK": frozen})])
+    got, _ = run(late, tracked, tmp_path / "bad", [Yahoo({"XLK": frozen})])
+    assert got["meta"]["omitted"] == ["XLK"] and got["meta"]["fallbacks"] == []
 
 
-def test_stale_allowance_and_day_coverage_are_configurable(tmp_path, full, tracked):
-    late = copy.deepcopy(full)
-    late["funds/xlk.json"] = _file(full, "XLK", PREV)
-    tracked["fallback"]["max_stale_funds"] = 1
-    got, _ = run(late, tracked, tmp_path / "ok", [])
-    assert {f["ticker"]: f for f in got["barometer"]["funds"]}["XLK"]["windows"] == {"1W": None, "1M": None}
-    late["aggregates.json"]["net"]["1D"]["flowAssetsPct"] = 43.1
+def test_a_thin_one_day_total_fails_even_with_spy_current(tmp_path, full, tracked):
+    full["aggregates.json"]["net"]["1D"]["flowAssetsPct"] = 43.1
     with pytest.raises(fff.SourceError, match="covers 43.1% of US ETF assets"):
-        fff.collect(FakeClient(late), tracked, None, tmp_path / "thin", sources=[])
+        fff.collect(FakeClient(full), tracked, None, tmp_path / "thin", sources=[])
+    assert not (tmp_path / "thin").exists()
 
 
 # --- share counts to flows ---------------------------------------------------------

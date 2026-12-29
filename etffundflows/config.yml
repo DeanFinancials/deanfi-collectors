@@ -17,9 +17,9 @@ etfiq:
 # Sources for funds ETFIQ is late on, tried in this order (README.md, Fallback sources).
 fallback:
   sources: [state_street, yahoo]
-  # Tracked funds (barometer and crypto) that may still be behind the edition after every
-  # source. 0: any one of them fails the run.
-  max_stale_funds: 0
+  # The run fails if one of these is still behind the edition after every source. Any other
+  # late fund is left out of the files.
+  required_funds: [SPY]
   # Least share of US ETF assets the one-day total must cover, in percent.
   min_day_coverage_pct: 50
 

@@ -162,6 +162,7 @@ def _apply(fills: Dict[str, Fill], latest: dict, aggregates: dict, index: dict, 
             key = "fundsIn" if flow > 0 else "fundsOut"
             total[key] = (total.get(key) or 0) + 1
         total["funds"] = (total.get("funds") or 0) + 1
+        index["funds"][t]["lastDaily"] = as_of
     latest["lead"] = None  # ETFIQ's sentence states its own total
 
     _rerank(aggregates["top"], fills, aggregates, sessions, desk_of, issuer)

@@ -591,35 +591,57 @@ def _lag_fund_files(docs, tickers, as_of="2026-11-24"):
 
 
 @pytest.mark.parametrize("prev", ["2026-11-24", "2026-11-20", None])
-def test_one_fund_behind_the_edition_fails_however_recent_the_published_file(tmp_path, docs, cfg, capsys, prev):
-    _lag_fund_files(docs, ["ivv"])
+def test_spy_behind_the_edition_fails_however_recent_the_published_file(tmp_path, docs, cfg, capsys, prev):
+    _lag_fund_files(docs, ["spy"])
     pub = _published(tmp_path / "pub", prev) if prev else None
-    with pytest.raises(fff.SourceError, match="IVV still behind"):
+    with pytest.raises(fff.SourceError, match="SPY still behind"):
         fff.collect(FakeClient(docs), cfg, pub, tmp_path / "out")
     assert "::error::" in capsys.readouterr().err
     assert not (tmp_path / "out").exists()
 
 
-def test_allow_lagging_writes_test_output_but_never_a_published_run(tmp_path, docs, cfg, capsys):
-    _lag_fund_files(docs, ["ivv"])
+@pytest.mark.parametrize("fail, as_of", [((), "2026-11-24"), ({"funds/ibit.json"}, None), ((), "2026-11-26")],
+                         ids=["late", "missing", "another-edition"])
+def test_any_other_late_fund_is_left_out_everywhere(tmp_path, docs, cfg, capsys, fail, as_of):
+    """No row, no history, no warning and no place in a label; only the log and meta.omitted name it."""
+    _lag_fund_files(docs, ["spy", "ibit"], as_of=AS_OF)
+    if as_of:
+        docs["funds/ibit.json"]["asOf"] = as_of
+    docs["funds/etha.json"] = dict(copy.deepcopy(docs["funds/spy.json"]), ticker="ETHA")
+    docs["funds/bitb.json"] = dict(copy.deepcopy(docs["funds/spy.json"]), ticker="BITB")
+    cfg["barometer"] = [{"ticker": t, "group": "test"} for t in ("SPY", "IBIT")]
     out = tmp_path / "out"
-    assert fff.collect(FakeClient(docs, fail={"funds/spy.json"}), cfg, None, out, allow_lagging=True) == 0
-    assert "::warning::" in capsys.readouterr().out
+    assert fff.collect(FakeClient(docs, fail=fail), cfg, None, out) == 0
     latest = json.loads((out / "etf_flows_latest.json").read_text())
-    funds = {f["ticker"]: f for f in latest["barometer"]["funds"]}
-    assert funds["IVV"]["fund_file"] is False and funds["IVV"]["windows"] == {"1W": None, "1M": None}
-    assert funds["IBIT"]["fund_file"] is True
-    assert json.loads((out / "etf_flows_history.json").read_text())["barometer"]["SPY"] is None
+    history = json.loads((out / "etf_flows_history.json").read_text())
+    assert latest["meta"].pop("omitted") == ["IBIT"]
+    assert [f["ticker"] for f in latest["barometer"]["funds"]] == ["SPY"]
+    assert [f["ticker"] for f in latest["crypto"]["funds"]] == ["ETHA", "BITB"]
+    assert latest["crypto"]["label"].startswith("Covers ETHA, BITB only")
+    assert "IBIT" not in history["barometer"] and "IBIT" not in history["barometer_pages"]
+    for part in ("barometer", "crypto", "meta"):
+        assert "IBIT" not in json.dumps(latest[part])
+    assert "left out of edition 2026-11-25: IBIT" in capsys.readouterr().out
+
+
+def test_a_fund_late_in_the_week_is_not_ranked_as_a_top_mover(docs, cfg):
+    movers = build(docs, cfg)["top_movers"]["1W"]
+    first = movers["inflows"][0]["ticker"]
+    docs["index.json"]["funds"][first] = {"coverage": "daily", "lastDaily": "2026-11-24"}
+    after = build(docs, cfg)["top_movers"]["1W"]
+    assert first not in [m["ticker"] for m in after["inflows"]]
+    assert first not in [e["ticker"] for e in after["excluded"]]
+    assert [m["rank"] for m in after["inflows"]] == list(range(1, len(after["inflows"]) + 1))
+
+
+def test_allow_lagging_writes_test_output_but_never_a_published_run(tmp_path, docs, cfg, capsys):
+    _lag_fund_files(docs, ["spy"])
+    out = tmp_path / "out"
+    assert fff.collect(FakeClient(docs), cfg, None, out, allow_lagging=True) == 0
+    assert "SPY still behind" in capsys.readouterr().out
+    assert json.loads((out / "etf_flows_latest.json").read_text())["meta"]["omitted"] == ["SPY"]
     with pytest.raises(SystemExit):
         fff.main(["--published", str(tmp_path / "p.json"), "--allow-lagging"])
-
-
-@pytest.mark.parametrize("fail, as_of", [({"funds/ivv.json"}, None), ((), "2026-11-26")], ids=["missing", "newer"])
-def test_a_fund_file_that_is_missing_or_from_another_edition_fails(tmp_path, docs, cfg, fail, as_of):
-    if as_of:
-        _lag_fund_files(docs, ["ivv"], as_of=as_of)
-    with pytest.raises(fff.SourceError, match="IVV still behind"):
-        fff.collect(FakeClient(docs, fail=fail), cfg, None, tmp_path / "out")
 
 
 def test_missing_configured_segment_and_ticker_are_warned_in_meta(tmp_path, docs, cfg):
