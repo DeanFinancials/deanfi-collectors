@@ -322,6 +322,11 @@ def validate_core(latest: dict, aggregates: dict, index: dict, series: dict) -> 
     _require(isinstance(groups, dict), "aggregates.json: groups is not an object")
     for kind in ("category", "desk", "segment"):
         _require(isinstance(groups.get(kind), dict) and groups[kind], f"aggregates.json: groups.{kind} is empty")
+        for name, wins in groups[kind].items():
+            for k in WINDOWS:
+                w = wins.get(k) if isinstance(wins, dict) else None
+                _require(not isinstance(w, dict) or w.get("flow") is None or _num(w.get("roundTrips")),
+                         f"aggregates.json: groups.{kind}.{name}.{k} has a flow but no roundTrips")
     top = aggregates.get("top")
     _require(isinstance(top, dict), "aggregates.json: top is not an object")
     for k in ("1D", "1W"):
@@ -1031,6 +1036,10 @@ def collect(client: EtfiqClient, cfg: dict, published: Optional[Path], out_dir: 
     print(f"✅ ETFIQ edition {as_of} (orders {order_date}): 1D {h['1D'].get('flow_usd')}, "
           f"1W {h['1W'].get('flow_usd')}, 1M {h['1M'].get('flow_usd')}; "
           f"{len(fund_files)}/{len(wanted)} fund files; {client.requests} requests")
+    for label, key, rows in (("day", "date", history_payload["daily"][-5:]),
+                             ("week of", "week_start", history_payload["weekly"][-1:])):
+        for r in rows:
+            print(f"   {label} {r[key]}: flow {r['flow_usd']}, round trips {r['round_trip_usd']}, funds {r['funds']}")
     return 0
 
 

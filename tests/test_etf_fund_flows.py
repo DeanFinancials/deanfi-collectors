@@ -466,6 +466,7 @@ def test_failed_fetch_exits_nonzero_and_keeps_good_file(monkeypatch, tmp_path, d
     lambda d: d["aggregates.json"]["groups"]["category"]["Stocks"]["1D"].update(flow=float("inf")),
     # the field names before schemaVersion 4: a renamed round trip must not publish as null
     lambda d: d["aggregates.json"]["net"]["1W"].update(heartbeat=d["aggregates.json"]["net"]["1W"].pop("roundTrips")),
+    lambda d: d["aggregates.json"]["groups"]["category"]["Stocks"]["1W"].pop("roundTrips"),
     lambda d: d["series.json"]["groups"]["all"]["all"].pop("weeklyRoundTrips"),
 ], ids=["no-funds", "no-asof", "no-ok-rows", "series-mismatch", "aggregates-missing-key",
         "net-empty", "net-window-null-flow", "net-window-renamed", "windows-missing-1W", "groups-empty",
@@ -473,7 +474,7 @@ def test_failed_fetch_exits_nonzero_and_keeps_good_file(monkeypatch, tmp_path, d
         "coverage-empty", "total-empty", "series-null", "aggregates-schema", "latest-schema",
         "fund-file-schema", "few-ok-rows", "repeated-ok-rows-string-flow", "weekly-missing",
         "months-missing", "monthly-misaligned", "nan-headline", "inf-category",
-        "net-round-trips-renamed", "weekly-round-trips-missing"])
+        "net-round-trips-renamed", "group-round-trips-missing", "weekly-round-trips-missing"])
 def test_empty_or_malformed_source_exits_nonzero_and_keeps_good_file(monkeypatch, tmp_path, docs, mutate):
     mutate(docs)
     code, unchanged = _run_main(monkeypatch, tmp_path, FakeClient(docs))
