@@ -15,7 +15,7 @@ One directory per collector: a `config.yml` plus one or more `fetch_*.py` script
 | `earningscalendar/` | Finnhub | `earnings-calendar.yml` | `earnings-calendar/` |
 | `earningssurprises/` | Finnhub | `earnings-surprises.yml` | `earnings-surprises/` |
 | `spgrowth/` | SEC EDGAR; yfinance, Alpha Vantage, Finnhub and FMP fallbacks | `sp-growth.yml` | `sp100growth/`, `sp500growth/` |
-| `etffundflows/` | ETFIQ (etfiq.com) flow files | `etf-fund-flows.yml` | `etf-fund-flows/` (`etf_flows_latest.json`, `etf_flows_history.json`, `daily/YYYY-MM-DD.json`) |
+| `etffundflows/` | ETFIQ (etfiq.com) flow files; State Street, then Yahoo Finance, for funds ETFIQ is late on | `etf-fund-flows.yml` | `etf-fund-flows/` (`etf_flows_latest.json`, `etf_flows_history.json`, `daily/YYYY-MM-DD.json`) |
 | `optionswhales/` | Alpaca options | `options-whales.yml` | `options-whales/` |
 | `stockwhales/` | Alpaca stocks | `stock-whales.yml` | `stock-whales/` (plus the `stock-whales/sessions/` store the collector reads back; `stockwhales/README.md`) |
 | `supportresistence/` | Alpaca bars | `support-resistence.yml` | `supportresistence/` |

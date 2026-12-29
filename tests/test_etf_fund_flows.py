@@ -387,21 +387,13 @@ def test_new_edition_writes_latest_archive_and_history(tmp_path, docs, cfg):
     assert "funds/ibit.json" in fetched and "funds/etha.json" in fetched
 
 
-def test_companion_from_another_night_writes_nothing_while_published_is_recent(tmp_path, docs, cfg):
-    docs["aggregates.json"]["asOf"] = "2026-11-24"
-    out = tmp_path / "out"
-    pub = _published(tmp_path / "pub", "2026-11-23")  # 2 sessions behind 11-25
-    assert fff.collect(FakeClient(docs), cfg, pub, out) == 0
-    assert not out.exists() or snapshot(out) == {}
-
-
-@pytest.mark.parametrize("prev", ["2026-11-20", None], ids=["3-sessions-behind", "nothing-published"])
-def test_persistent_companion_mismatch_fails_once_published_is_stale(tmp_path, docs, cfg, capsys, prev):
-    docs["series.json"]["asOf"] = "2026-11-24"
+@pytest.mark.parametrize("name", ["aggregates.json", "index.json", "series.json"])
+@pytest.mark.parametrize("prev", ["2026-11-24", None], ids=["published-recent", "nothing-published"])
+def test_companion_from_another_night_fails_and_writes_nothing(tmp_path, docs, cfg, name, prev):
+    docs[name]["asOf"] = "2026-11-24"
     pub = _published(tmp_path / "pub", prev) if prev else None
-    with pytest.raises(fff.SourceError):
+    with pytest.raises(fff.SourceError, match="disagree on asOf"):
         fff.collect(FakeClient(docs), cfg, pub, tmp_path / "out")
-    assert "::error::" in capsys.readouterr().err
     assert not (tmp_path / "out").exists()
 
 
@@ -412,6 +404,7 @@ def test_sessions_after_counts_nyse_sessions():
 
 def _run_main(monkeypatch, tmp_path, client):
     monkeypatch.setattr(fff, "EtfiqClient", lambda *a, **k: client)
+    monkeypatch.setattr(fff, "build_sources", lambda *a, **k: [])  # no network
     out = tmp_path / "out"
     out.mkdir()
     good = out / "etf_flows_latest.json"
@@ -585,10 +578,8 @@ def test_every_fund_file_failing_exits_nonzero(monkeypatch, tmp_path, docs):
     assert code == 1 and unchanged
 
 
-def test_under_80_percent_of_fund_files_exits_nonzero(monkeypatch, tmp_path, docs):
-    # the shipped config wants 12 files from the fixture index; 9 of 12 is 75%
-    fail = {"funds/spy.json", "funds/ivv.json", "funds/qqq.json"}
-    code, unchanged = _run_main(monkeypatch, tmp_path, FakeClient(docs, fail=fail))
+def test_one_fund_file_failing_exits_nonzero(monkeypatch, tmp_path, docs):
+    code, unchanged = _run_main(monkeypatch, tmp_path, FakeClient(docs, fail={"funds/spy.json"}))
     assert code == 1 and unchanged
 
 
@@ -599,56 +590,36 @@ def _lag_fund_files(docs, tickers, as_of="2026-11-24"):
         docs[f"funds/{t}.json"] = doc
 
 
-def test_lagging_fund_files_write_nothing_while_published_is_recent(tmp_path, docs, cfg, capsys):
-    _lag_fund_files(docs, ["spy", "ivv", "qqq"])  # 9 of 12 match: under 80%
-    out = tmp_path / "out"
-    pub = _published(tmp_path / "pub", "2026-11-23")  # 2 sessions behind 11-25
-    assert fff.collect(FakeClient(docs), cfg, pub, out) == 0
-    assert not out.exists() or snapshot(out) == {}
-    assert "::warning::" in capsys.readouterr().out
-
-
-@pytest.mark.parametrize("prev", ["2026-11-20", None], ids=["3-sessions-behind", "nothing-published"])
-def test_lagging_fund_files_fail_once_published_is_stale(tmp_path, docs, cfg, capsys, prev):
-    _lag_fund_files(docs, ["spy", "ivv", "qqq"])
+@pytest.mark.parametrize("prev", ["2026-11-24", "2026-11-20", None])
+def test_one_fund_behind_the_edition_fails_however_recent_the_published_file(tmp_path, docs, cfg, capsys, prev):
+    _lag_fund_files(docs, ["ivv"])
     pub = _published(tmp_path / "pub", prev) if prev else None
-    with pytest.raises(fff.SourceError):
+    with pytest.raises(fff.SourceError, match="IVV still behind"):
         fff.collect(FakeClient(docs), cfg, pub, tmp_path / "out")
     assert "::error::" in capsys.readouterr().err
+    assert not (tmp_path / "out").exists()
 
 
 def test_allow_lagging_writes_test_output_but_never_a_published_run(tmp_path, docs, cfg, capsys):
-    _lag_fund_files(docs, ["spy", "ivv", "qqq"])
+    _lag_fund_files(docs, ["ivv"])
     out = tmp_path / "out"
-    assert fff.collect(FakeClient(docs), cfg, None, out, allow_lagging=True) == 0
+    assert fff.collect(FakeClient(docs, fail={"funds/spy.json"}), cfg, None, out, allow_lagging=True) == 0
     assert "::warning::" in capsys.readouterr().out
-    funds = {f["ticker"]: f for f in json.loads((out / "etf_flows_latest.json").read_text())["barometer"]["funds"]}
-    assert funds["SPY"]["fund_file"] is False and funds["IBIT"]["fund_file"] is True
+    latest = json.loads((out / "etf_flows_latest.json").read_text())
+    funds = {f["ticker"]: f for f in latest["barometer"]["funds"]}
+    assert funds["IVV"]["fund_file"] is False and funds["IVV"]["windows"] == {"1W": None, "1M": None}
+    assert funds["IBIT"]["fund_file"] is True
+    assert json.loads((out / "etf_flows_history.json").read_text())["barometer"]["SPY"] is None
     with pytest.raises(SystemExit):
         fff.main(["--published", str(tmp_path / "p.json"), "--allow-lagging"])
-    # failed fetches are not a lag: still under 80%
-    with pytest.raises(fff.SourceError, match="need 80%"):
-        fff.collect(FakeClient(docs, fail={"funds/spy.json", "funds/ivv.json", "funds/qqq.json"}),
-                    cfg, None, tmp_path / "out2", allow_lagging=True)
 
 
-def test_fund_files_from_a_newer_edition_do_not_count_as_lagging(tmp_path, docs, cfg):
-    _lag_fund_files(docs, ["spy", "ivv", "qqq"], as_of="2026-11-26")
-    pub = _published(tmp_path / "pub", "2026-11-23")
-    with pytest.raises(fff.SourceError, match="need 80%"):
-        fff.collect(FakeClient(docs), cfg, pub, tmp_path / "out")
-
-
-def test_one_fund_file_failing_still_publishes_with_null_history(tmp_path, docs, cfg):
-    out = tmp_path / "out"
-    client = FakeClient(docs, fail={"funds/ivv.json"})
-    assert fff.collect(client, cfg, None, out) == 0
-    hist = json.loads((out / "etf_flows_history.json").read_text())
-    assert hist["barometer"]["IVV"] is None
-    assert hist["barometer"]["SPY"]
-    ivv = next(f for f in json.loads((out / "etf_flows_latest.json").read_text())["barometer"]["funds"]
-               if f["ticker"] == "IVV")
-    assert ivv["fund_file"] is False and ivv["windows"] == {"1W": None, "1M": None}
+@pytest.mark.parametrize("fail, as_of", [({"funds/ivv.json"}, None), ((), "2026-11-26")], ids=["missing", "newer"])
+def test_a_fund_file_that_is_missing_or_from_another_edition_fails(tmp_path, docs, cfg, fail, as_of):
+    if as_of:
+        _lag_fund_files(docs, ["ivv"], as_of=as_of)
+    with pytest.raises(fff.SourceError, match="IVV still behind"):
+        fff.collect(FakeClient(docs, fail=fail), cfg, None, tmp_path / "out")
 
 
 def test_missing_configured_segment_and_ticker_are_warned_in_meta(tmp_path, docs, cfg):

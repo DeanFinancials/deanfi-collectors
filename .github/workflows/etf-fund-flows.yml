@@ -13,12 +13,13 @@ on:
   workflow_dispatch:
     inputs:
       mode:
-        description: 'Run mode (test uploads an artifact; full publishes)'
+        description: 'Run mode (test uploads an artifact; test-fallbacks checks every source; full publishes)'
         required: false
         default: 'test'
         type: choice
         options:
           - test
+          - test-fallbacks
           - full
 
 env:
@@ -114,13 +115,22 @@ jobs:
       - name: Install dependencies
         run: pip install -r requirements.txt
 
+      # Pulls from ETFIQ, State Street and Yahoo, backtests State Street against ETFIQ
+      # and checks that a run with a fund still behind refuses to write. No output.
+      - name: Check sources and drill fallbacks
+        if: github.event_name == 'workflow_dispatch' && inputs.mode == 'test-fallbacks'
+        run: python etffundflows/check_fallbacks.py
+
       # Fails closed: no continue-on-error. A fetch, parse or completeness
       # failure exits 1 before anything is written, the publish steps are
-      # skipped and deanfi-data keeps its last good files. On publishing runs an
+      # skipped and deanfi-data keeps its last good files. Funds ETFIQ is late on are
+      # filled from State Street, then Yahoo; one still behind after that fails too
+      # (etffundflows/README.md, Fallback sources). On publishing runs an
       # edition that is not newer than the published etf_flows_latest.json
-      # writes nothing and exits 0; test runs write even while per-fund files trail
+      # writes nothing and exits 0; test runs write even while funds are behind
       # the edition (--allow-lagging), for the artifact.
       - name: Generate ETF fund flows
+        if: inputs.mode != 'test-fallbacks'
         env:
           EVENT_NAME: ${{ github.event_name }}
           MODE: ${{ inputs.mode }}
@@ -139,7 +149,7 @@ jobs:
           fi
 
       - name: Upload test-mode outputs as artifact
-        if: env.PUBLISH != 'true'
+        if: env.PUBLISH != 'true' && inputs.mode != 'test-fallbacks'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
         with:
           name: etf-fund-flows-test-output

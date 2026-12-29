@@ -14,6 +14,23 @@ etfiq:
   # One retry after a connection error or 5xx, after this many seconds.
   retry_wait_seconds: 10
 
+# Sources for funds ETFIQ is late on, tried in this order (README.md, Fallback sources).
+fallback:
+  sources: [state_street, yahoo]
+  # Tracked funds (barometer and crypto) that may still be behind the edition after every
+  # source. 0: any one of them fails the run.
+  max_stale_funds: 0
+  # Least share of US ETF assets the one-day total must cover, in percent.
+  min_day_coverage_pct: 50
+
+# State Street's daily NAV history, one workbook per fund. Used with its permission.
+state_street:
+  base_url: "https://www.ssga.com/library-content/products/fund-data/etfs/us"
+  user_agent: "deanfi-collectors (+https://deanfi.com)"
+  min_interval_seconds: 0.5
+  timeout_seconds: 30
+  retry_wait_seconds: 10
+
 output:
   directory: "./output"
   latest_file: "etf_flows_latest.json"

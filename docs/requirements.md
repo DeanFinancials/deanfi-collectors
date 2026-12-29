@@ -19,6 +19,7 @@ Toolchain and engineering rules beyond the invariants in `AGENTS.md`.
 | Alpaca Market Data | `ALPACA_API_KEY`, `ALPACA_API_SECRET` | Use `https://data.alpaca.markets` for market data. The one trading-API call is `optionswhales/`'s contract list (`/v2/options/contracts`, host `collection.contracts_base_url`, paper-api by default). Collectors cap requests below the 200/minute free limit. |
 | SEC EDGAR | none | Requires a descriptive User-Agent (`spgrowth/config.yml`). |
 | ETFIQ (etfiq.com) | none | No published rate limit; responses cache for 600s. Keep to about 1 request/second and a few dozen requests per new edition (`etffundflows/config.yml`). Republish only ETFIQ-computed fields, with attribution (`etffundflows/README.md`). |
+| State Street (ssga.com) | none | Fund NAV history workbooks, used with State Street's permission and only when ETFIQ is late on its funds. About 176 requests, at most 2 per second (`etffundflows/config.yml`). Never publish the NAV, shares or net assets. |
 
 ## Collector rules
 

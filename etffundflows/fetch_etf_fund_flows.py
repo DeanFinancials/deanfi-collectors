@@ -18,6 +18,10 @@ Request order keeps no-change runs to one request: daily/latest.json first; if
 its asOf is not newer than the published file (--published), the run stops
 without writing. Any fetch, parse or completeness failure exits 1 and writes
 nothing.
+
+Funds ETFIQ is late on are filled from State Street, then Yahoo Finance
+(fallback_sources.py, fallback_fill.py). A tracked fund still behind the edition
+after that fails the run: old figures are never published, labelled or not.
 """
 from __future__ import annotations
 
@@ -36,6 +40,9 @@ import requests
 import yaml
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from fallback_fill import extend_fund_file, fill_fund, fill_issuer  # noqa: E402
+from fallback_sources import SourceUnavailable, StateStreetSource, YahooSource  # noqa: E402
 from shared.fetch_guard import assert_enough_succeeded  # noqa: E402
 
 # Window keys, the same as ETFIQ's (methodology/flows): 1D is the flow date, 1W
@@ -58,13 +65,8 @@ OUTPUT_SCHEMA_VERSION = 3
 # from it) and must never be stored. Checked on every payload before writing.
 FORBIDDEN_KEY = re.compile(r"nav|net_?assets|start_?assets|shares|aum|flow_?assets", re.IGNORECASE)
 
-# Minimum share of the index's daily-covered funds with an `ok` row, and of
-# the wanted per-fund files that must load, for a run to publish.
+# Minimum share of the index's daily-covered funds with an `ok` row for a run to publish.
 MIN_OK_SHARE = 0.5
-MIN_FUND_FILE_SHARE = 0.8
-# A run whose ETFIQ files disagree on asOf fails (instead of skipping) once
-# the published edition is more than this many NYSE sessions old.
-MAX_STALE_SESSIONS = 2
 # ETFIQ's latest edition may trail the last completed NYSE session by its own
 # lag (orders of D-1 dated D, published a session or two later). Beyond this
 # many sessions the source is treated as frozen and the run fails.
@@ -690,6 +692,7 @@ def fund_row(ticker: str, rows_by_ticker: Dict[str, dict], fund: Optional[dict])
         "streak": _fund_streak(fund),
         "unusual": _fund_unusual(fund),
         "fund_file": fund is not None,
+        "data_source": (r or {}).get("dataSource") or "ETFIQ",
         "page": (r or {}).get("page") or _page(ticker),
     }
 
@@ -775,6 +778,9 @@ LATEST_README = {
                    "(meta.schema_version 2) included it in totals too. Top movers keep ETFIQ's order "
                    "(flow net of round trips) and leave out a fund whose round trip is at least half "
                    "its flow.",
+    "fallbacks": "meta.fallbacks lists any other source used for funds ETFIQ was late on, with the "
+                 "sessions filled; barometer and crypto funds name theirs in data_source. Empty means "
+                 "every figure is ETFIQ's.",
     "licence": "ETFIQ-computed numbers, republished with attribution under https://etfiq.com/license/. "
                "Issuer NAV, shares outstanding and net assets are not included.",
     "fields_doc": "deanfi-collectors etffundflows/README.md",
@@ -798,9 +804,14 @@ HISTORY_README = {
 }
 
 
+def _fallback_note(fallbacks: Optional[List[dict]]) -> str:
+    return "".join(f"; flows of {f['funds']} funds on {', '.join(f['sessions'])}, and the totals they are "
+                   f"part of (computed here from {f['source']} data)" for f in fallbacks or [])
+
+
 def build_latest(latest: dict, aggregates: dict, index: dict, fund_files: Dict[str, dict],
                  cfg: dict, generated_at: str, order_date: str,
-                 warnings: Optional[List[str]] = None) -> dict:
+                 warnings: Optional[List[str]] = None, fallbacks: Optional[List[dict]] = None) -> dict:
     as_of = latest["asOf"]
     rows_by_ticker = {f["ticker"]: f for f in latest["funds"] if isinstance(f, dict) and f.get("ticker")}
     names = {t: r.get("name") for t, r in rows_by_ticker.items()}
@@ -816,7 +827,8 @@ def build_latest(latest: dict, aggregates: dict, index: dict, fund_files: Dict[s
             "etfiq_fields": "every flow, round trip, flow_pct, count, coverage percentage, streak, "
                             "unusual rank, label and the lead sentence",
             "derived_fields": "meta.order_date (NYSE calendar); rotation.regions.buckets totals "
-                              "(sums of ETFIQ segment flows); windows.*.complete (days == of)",
+                              "(sums of ETFIQ segment flows); windows.*.complete (days == of)"
+                              + _fallback_note(fallbacks),
         },
         "meta": {
             "as_of": as_of,
@@ -827,6 +839,7 @@ def build_latest(latest: dict, aggregates: dict, index: dict, fund_files: Dict[s
                                       "aggregates": aggregates.get("schemaVersion"),
                                       "index": index.get("schemaVersion")},
             "warnings": list(warnings or []),
+            "fallbacks": list(fallbacks or []),
         },
         "headline": build_headline(latest, aggregates, order_date),
         "coverage": build_coverage(index, cfg.get("notable_issuers", [])),
@@ -843,7 +856,8 @@ def build_latest(latest: dict, aggregates: dict, index: dict, fund_files: Dict[s
 
 
 def build_history(series: dict, aggregates: dict, index: dict, fund_files: Dict[str, dict],
-                  cfg: dict, generated_at: str, wanted: Optional[List[str]] = None) -> dict:
+                  cfg: dict, generated_at: str, wanted: Optional[List[str]] = None,
+                  fallbacks: Optional[List[dict]] = None) -> dict:
     out_cfg = cfg.get("output") or {}
     n = int(out_cfg.get("history_sessions", 250))
     nb = int(out_cfg.get("barometer_history_sessions", 63))
@@ -886,8 +900,10 @@ def build_history(series: dict, aggregates: dict, index: dict, fund_files: Dict[
         "cite": {"series": _cite(series.get("cite") or {}),
                  "etfiq_fields": "every flow, round trip and fund count",
                  "derived_fields": "daily[].flow_usd is the step between consecutive points of "
-                                   "ETFIQ's running total (series.json groups.all.all.cum)"},
-        "meta": {"as_of": as_of, "generated_at": generated_at, "schema_version": OUTPUT_SCHEMA_VERSION},
+                                   "ETFIQ's running total (series.json groups.all.all.cum)"
+                                   + _fallback_note(fallbacks)},
+        "meta": {"as_of": as_of, "generated_at": generated_at, "schema_version": OUTPUT_SCHEMA_VERSION,
+                 "fallbacks": list(fallbacks or [])},
         "coverage_change": {"capture_from": capture.get("from"),
                             "note": "Before this date only funds with issuer history files are counted."},
         "daily": daily,
@@ -925,12 +941,93 @@ def check_attribution(name: str, payload: dict, as_of: str) -> None:
 # --------------------------------------------------------------------------- run
 
 
+def build_sources(cfg: dict, disabled: Iterable[str] = ()) -> list:
+    """The fallback sources in the config's order, less any disabled for a drill."""
+    ss = cfg.get("state_street") or {}
+    make = {
+        "state_street": lambda: StateStreetSource(
+            ss["base_url"], ss["user_agent"], float(ss.get("min_interval_seconds", 0.5)),
+            float(ss.get("timeout_seconds", 30)), float(ss.get("retry_wait_seconds", 10))),
+        "yahoo": YahooSource,
+    }
+    return [make[n]() for n in (cfg.get("fallback") or {}).get("sources") or [] if n not in set(disabled)]
+
+
+def _fallback_record(source, tickers: Iterable[str], sessions: Iterable[str]) -> dict:
+    return {"source": source.name, "url": source.url, "funds": len(list(tickers)), "sessions": sorted(set(sessions))}
+
+
+def fill_late_funds(sources: list, docs: Dict[str, dict], stale: Dict[str, dict], fund_files: Dict[str, dict],
+                    as_of: str) -> Tuple[List[dict], List[str]]:
+    """Fill what ETFIQ is late on, each source in turn. Returns the sources used and why others were not.
+
+    An issuer's own source completes the totals (docs, in place) as well as its tracked funds; any
+    other source is tried for one tracked fund at a time. stale and fund_files are updated.
+    """
+    latest, aggregates, index, series = (docs[k] for k in ("latest", "aggregates", "index", "series"))
+    start = date.fromisoformat(aggregates["windows"]["1M"]["from"]) - timedelta(days=14)
+    sessions = _nyse_sessions(start, date.fromisoformat(as_of))
+    used, why = [], []
+    for source in sources:
+        try:
+            if getattr(source, "issuer", None):
+                done = fill_issuer(source, latest, aggregates, index, series, as_of, sessions)
+                if done is None:
+                    continue
+                fills = done.fills
+                used.append(_fallback_record(source, fills, [d for f in fills.values() for d in f.new_days]))
+                print(f"   {source.name}: filled {len(fills)} funds"
+                      + (f"; no reading for {', '.join(done.unfilled)}" if done.unfilled else ""))
+            else:
+                fills = {}
+                for t in sorted(stale):
+                    try:
+                        fills[t] = fill_fund(source, stale[t], as_of, sessions)
+                    except SourceUnavailable as e:
+                        why.append(f"{source.name}: {e}")
+        except SourceUnavailable as e:
+            why.append(f"{source.name}: {e}")
+            continue
+        extended = {}
+        for t in sorted(set(fills) & set(stale)):
+            try:
+                extended[t] = extend_fund_file(stale[t], fills[t], aggregates, as_of, sessions)
+            except SourceUnavailable as e:
+                why.append(f"{source.name}: {e}")
+        if extended and not getattr(source, "issuer", None):
+            used.append(_fallback_record(source, extended, [d for t in extended for d in fills[t].new_days]))
+            for t in extended:
+                if not any(f.get("ticker") == t for f in latest["funds"]):
+                    latest["funds"].append({
+                        "ticker": t, "name": stale[t].get("name"), "issuer": stale[t].get("issuer"),
+                        "flowUsd": fills[t].flows[as_of], "roundTripUsd": None, "flowPctOfStartNetAssets": None,
+                        "status": "ok", "why": None, "dataSource": source.name})
+        for t, doc in extended.items():
+            fund_files[t] = doc
+            stale.pop(t)
+    return used, why
+
+
+def check_current(cfg: dict, aggregates: dict, stale: Iterable[str], as_of: str, why: List[str]) -> None:
+    """The edition is current, or the run fails: no tracked fund behind it and enough of the market in the day."""
+    rules = cfg.get("fallback") or {}
+    stale = sorted(stale)
+    detail = f" ({'; '.join(why)})" if why else ""
+    _require(len(stale) <= int(rules.get("max_stale_funds", 0)),
+             f"{', '.join(stale)} still behind edition {as_of} after every source{detail}")
+    day = aggregates["net"]["1D"].get("flowAssetsPct")
+    floor = float(rules.get("min_day_coverage_pct", 50))
+    _require(_num(day) and day >= floor,
+             f"the {as_of} one-day total covers {day}% of US ETF assets (need {floor:g}%){detail}")
+
+
 def collect(client: EtfiqClient, cfg: dict, published: Optional[Path], out_dir: Path,
             max_fund_files: Optional[int] = None, now: Optional[datetime] = None,
-            allow_lagging: bool = False) -> int:
+            allow_lagging: bool = False, sources: Optional[list] = None) -> int:
     """Fetch, build and write. Returns 0 (written or nothing new); raises SourceError on failure.
 
-    allow_lagging is for unpublished test output: it writes although per-fund files trail the edition.
+    sources are the fallbacks for funds ETFIQ is late on, in order. allow_lagging is for unpublished
+    test output: it writes although funds are still behind the edition after them.
     """
     latest = client.get_json("daily/latest.json")
     validate_edition(latest)
@@ -955,17 +1052,10 @@ def collect(client: EtfiqClient, cfg: dict, published: Optional[Path], out_dir: 
         _require(isinstance(doc, dict), f"{name}: not an object")
         check_schema(name, doc, EXPECTED_SCHEMA[name])
     others = {"aggregates": aggregates.get("asOf"), "index": index.get("asOf"), "series": series.get("asOf")}
-    if any(v != as_of for v in others.values()):
-        msg = f"ETFIQ files disagree on asOf (edition {as_of}: " + \
-              ", ".join(f"{k} {v}" for k, v in others.items()) + ")"
-        behind = sessions_after(prev, as_of) if prev else None
-        if behind is None or behind > MAX_STALE_SESSIONS:
-            print(f"::error::{msg}; published edition {prev or 'none'} is "
-                  f"{behind if behind is not None else 'unknown'} sessions behind", file=sys.stderr)
-            raise SourceError(msg)
-        # ETFIQ rebuilds its files one by one; a later run picks up a consistent set.
-        print(f"::warning::{msg}; nothing written")
-        return 0
+    # ETFIQ rebuilds its files one by one; a run in the middle fails and the next one retries.
+    _require(all(v == as_of for v in others.values()),
+             f"ETFIQ files disagree on asOf (edition {as_of}: "
+             + ", ".join(f"{k} {v}" for k, v in others.items()) + ")")
     validate_core(latest, aggregates, index, series)
 
     order_date = order_date_for(as_of)
@@ -977,49 +1067,45 @@ def collect(client: EtfiqClient, cfg: dict, published: Optional[Path], out_dir: 
     if max_fund_files is not None:
         wanted = wanted[:max_fund_files]
     fund_files: Dict[str, dict] = {}
-    lagging: List[str] = []  # files whose only problem is an older asOf (ETFIQ still rebuilding them)
+    stale: Dict[str, dict] = {}  # files whose only problem is an older asOf
+    broken: List[str] = []
     for t in wanted:
         try:
             doc = client.get_json(f"funds/{t.lower()}.json")
         except SourceError as e:
             print(f"⚠️  {e}", file=sys.stderr)
+            broken.append(t)
             continue
         check_schema(f"funds/{t.lower()}.json", doc, EXPECTED_SCHEMA["funds"])
         problem = valid_fund_file(doc, t, as_of)
         if problem is None:
             fund_files[t] = doc
         else:
-            if isinstance(doc, dict) and isinstance(doc.get("asOf"), str) and doc["asOf"] < as_of:
-                lagging.append(t)
+            older = isinstance(doc, dict) and isinstance(doc.get("asOf"), str) and doc["asOf"] < as_of
+            if older and valid_fund_file(doc, t, doc["asOf"]) is None:
+                stale[t] = doc
+            else:
+                broken.append(t)
             print(f"⚠️  funds/{t.lower()}.json not used: {problem}", file=sys.stderr)
-    enough = MIN_FUND_FILE_SHARE * len(wanted)
-    short_by_lag = len(fund_files) < enough <= len(fund_files) + len(lagging)
-    if short_by_lag and allow_lagging:
-        print(f"::warning::only {len(fund_files)}/{len(wanted)} per-fund files match edition {as_of}; "
-              "writing test output without the rest, a publishing run would not")
-    elif short_by_lag:
-        # Like the companion-file check above: ETFIQ (or an issuer it reads) lags on some
-        # funds, and a later run picks up the full set. Fail once the published edition is stale.
-        msg = (f"only {len(fund_files)}/{len(wanted)} per-fund files match edition {as_of}; "
-               f"{len(lagging)} trail it ({', '.join(lagging)})")
-        behind = sessions_after(prev, as_of) if prev else None
-        if behind is None or behind > MAX_STALE_SESSIONS:
-            print(f"::error::{msg}; published edition {prev or 'none'} is "
-                  f"{behind if behind is not None else 'unknown'} sessions behind", file=sys.stderr)
-            raise SourceError(msg)
-        print(f"::warning::{msg}; nothing written")
-        return 0
-    assert_enough_succeeded(len(fund_files), len(wanted), label="etf fund flows (ETFIQ fund files)")
-    _require(len(fund_files) >= enough or (short_by_lag and allow_lagging),
-             f"only {len(fund_files)}/{len(wanted)} per-fund files loaded (need {MIN_FUND_FILE_SHARE:.0%})")
+
+    docs = {"latest": latest, "aggregates": aggregates, "index": index, "series": series}
+    fallbacks, why = fill_late_funds(sources or [], docs, stale, fund_files, as_of)
+    assert_enough_succeeded(len(fund_files), len(wanted), label="etf fund flows (per-fund readings)")
+    try:
+        check_current(cfg, aggregates, [*stale, *broken], as_of, why)
+    except SourceError as e:
+        if not allow_lagging:
+            print(f"::error::{e}", file=sys.stderr)
+            raise
+        print(f"::warning::{e}; writing test output anyway, a publishing run would not")
 
     warnings = source_warnings(aggregates, index, latest, cfg)
     for w in warnings:
         print(f"::warning::{w}")
     generated_at = _utc_now()
     latest_payload = build_latest(latest, aggregates, index, fund_files, cfg, generated_at, order_date,
-                                  warnings)
-    history_payload = build_history(series, aggregates, index, fund_files, cfg, generated_at, wanted)
+                                  warnings, fallbacks)
+    history_payload = build_history(series, aggregates, index, fund_files, cfg, generated_at, wanted, fallbacks)
 
     check_attribution("etf_flows_latest.json", latest_payload, as_of)
     check_attribution("etf_flows_history.json", history_payload, as_of)
@@ -1035,7 +1121,8 @@ def collect(client: EtfiqClient, cfg: dict, published: Optional[Path], out_dir: 
     h = latest_payload["headline"]["windows"]
     print(f"✅ ETFIQ edition {as_of} (orders {order_date}): 1D {h['1D'].get('flow_usd')}, "
           f"1W {h['1W'].get('flow_usd')}, 1M {h['1M'].get('flow_usd')}; "
-          f"{len(fund_files)}/{len(wanted)} fund files; {client.requests} requests")
+          f"{len(fund_files)}/{len(wanted)} funds current; coverage {h['1D'].get('coverage_assets_pct')}%; "
+          f"fallbacks: {', '.join(f['source'] for f in fallbacks) or 'none needed'}; {client.requests} ETFIQ requests")
     for label, key, rows in (("day", "date", history_payload["daily"][-5:]),
                              ("week of", "week_start", history_payload["weekly"][-1:])):
         for r in rows:
@@ -1052,7 +1139,9 @@ def main(argv: Optional[List[str]] = None) -> int:
                                         "than its meta.as_of is skipped")
     ap.add_argument("--max-fund-files", type=int, help="fetch at most this many per-fund files (testing)")
     ap.add_argument("--allow-lagging", action="store_true",
-                    help="write even when per-fund files trail the edition (test output, never published)")
+                    help="write even when funds are still behind the edition (test output, never published)")
+    ap.add_argument("--disable-source", action="append", default=[], choices=["state_street", "yahoo"],
+                    help="leave a fallback source out, to see what the run does without it")
     args = ap.parse_args(argv)
     if args.allow_lagging and args.published:
         ap.error("--allow-lagging is for test output; it cannot be used with --published")
@@ -1065,7 +1154,8 @@ def main(argv: Optional[List[str]] = None) -> int:
                          float(e.get("timeout_seconds", 30)), float(e.get("retry_wait_seconds", 10)))
     try:
         return collect(client, cfg, Path(args.published) if args.published else None, out_dir,
-                       args.max_fund_files, allow_lagging=args.allow_lagging)
+                       args.max_fund_files, allow_lagging=args.allow_lagging,
+                       sources=build_sources(cfg, args.disable_source))
     except SourceError as err:
         print(f"❌ etf fund flows: {err}; nothing written", file=sys.stderr)
         return 1

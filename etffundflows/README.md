@@ -11,9 +11,10 @@ Issuer-published data is **not** covered: NAV, shares outstanding and stated net
 ## What a run does
 
 1. Fetch `daily/latest.json`. If its `asOf` is not newer than the published `etf_flows_latest.json` (`--published`), stop: nothing is written, so the workflow commits nothing and freshness is not bumped. A no-change run makes this one request.
-2. Fetch `aggregates.json`, `index.json` (coverage) and `series.json`. If any has a different `asOf` from the edition (ETFIQ mid-rebuild), stop without writing so a later run picks up a consistent set; once the published edition is more than 2 NYSE sessions behind (or none is published), the mismatch fails the run instead (`::error::`, exit 1), so a lasting mismatch cannot go stale silently.
+2. Fetch `aggregates.json`, `index.json` (coverage) and `series.json`. If any has a different `asOf` from the edition (ETFIQ mid-rebuild), the run fails and the next one retries.
 3. Check the files are complete (below), then fetch `funds/{ticker}.json` for each daily-covered barometer and crypto fund (about 39 requests, only on a run with a new edition). These are the only source of a named fund's 1W and 1M flows, current streak and unusual ranks.
-4. Write `etf_flows_history.json`, `daily/<asOf>.json` and `etf_flows_latest.json`.
+4. Fill the funds ETFIQ is late on from the fallback sources (below), then check the edition is current. A tracked fund still behind it fails the run.
+5. Write `etf_flows_history.json`, `daily/<asOf>.json` and `etf_flows_latest.json`.
 
 Requests go out at most about one per second, with a 30-second timeout and the generic User-Agent in `config.yml`.
 
@@ -21,13 +22,30 @@ The run exits 1 before writing anything when:
 
 - a core file fails to fetch or parse, or any ETFIQ file's `schemaVersion` differs from the one pinned in `EXPECTED_SCHEMA` (daily 2, aggregates 4, index 4, series 4, per-fund 4);
 - a part the outputs are built from is missing or thin: `total.flowUsd`, `windows` and `net` (flow and round trips) for each of 1D/1W/1M, non-empty `groups.category`/`desk`/`segment` with a `roundTrips` beside every flow, non-empty top inflows and outflows for 1D and 1W, non-empty `index.funds` and `coverage.daily`, a non-number in `series.json`'s running total, or weekly/monthly arrays that are missing or not aligned with their dates;
-- fewer than 50% of the funds `index.json` marks daily-covered appear as distinct `ok` rows with a finite numeric flow, or fewer than 80% of the wanted per-fund files are usable: a file counts only when its ticker and `asOf` match the request and its `windows`, `daily`, `streak` and `unusual` are well formed (nulls allowed) (`shared/fetch_guard.py` also stops a run with none);
+- fewer than 50% of the funds `index.json` marks daily-covered appear as distinct `ok` rows with a finite numeric flow, or no wanted per-fund file is usable: a file counts only when its ticker and `asOf` match the request and its `windows`, `daily`, `streak` and `unusual` are well formed (nulls allowed) (`shared/fetch_guard.py` also stops a run with none);
 - ETFIQ's `latest.asOf` is more than 3 NYSE sessions behind the last completed session (`MAX_SOURCE_LAG_SESSIONS`; a grace for ETFIQ's own lag). This fires with `::error::` even when there is nothing new to write, so a frozen source cannot hide behind the no-change skip;
-- an output lacks an etfiq.com `source.url`, a `source.license_url` or a `source.as_of` equal to the edition, or holds NaN or infinity (the JSON writer refuses non-finite numbers; both files are serialized before either is written).
+- an output lacks an etfiq.com `source.url`, a `source.license_url` or a `source.as_of` equal to the edition, or holds NaN or infinity (the JSON writer refuses non-finite numbers; both files are serialized before either is written);
+- any barometer or crypto fund is still behind the edition after every source (`fallback.max_stale_funds`, 0), or the one-day total covers less than 50% of US ETF assets (`fallback.min_day_coverage_pct`);
+- `aggregates.json`, `index.json` or `series.json` carries a different `asOf` from `daily/latest.json`.
 
-When ETFIQ's files are out of step with each other, the run writes nothing and exits 0 with a `::warning::` while the published edition is at most 2 NYSE sessions behind the new one (`MAX_STALE_SESSIONS`), and exits 1 after that. This covers `aggregates.json`, `index.json` or `series.json` carrying a different `asOf` than `daily/latest.json`, and per-fund files that fall under 80% only because some still carry an older `asOf` (an issuer's shares data arriving late).
+An old figure is never published, with or without a label. A fund with a current file but no one-day reading (`spans-sessions`, `held`) is not stale: its row says why and the flow is null.
 
-A configured segment or barometer ticker the source no longer has is listed in `meta.warnings` (and logged as a workflow warning); a fund whose file failed has null windows and a null history entry.
+A configured segment or barometer ticker the source no longer has is listed in `meta.warnings` (and logged as a workflow warning).
+
+## Fallback sources
+
+ETFIQ publishes an edition before every issuer's counts are in, usually State Street's around half trading days (the 2026-11-27 and 2026-12-24 editions). Those funds are then missing from the one-day totals, not only from their own rows: the 2026-12-24 edition's covered 43% of US ETF assets instead of about 56%. `config.yml` `fallback.sources` lists what stands in, in order:
+
+1. **State Street** (`fallback_sources.py` `StateStreetSource`): the daily NAV history workbook of each fund on ssga.com, used with State Street's permission. When any of its funds is late, the run reads every one (about 176 workbooks, two to four minutes), works out each flow as ETFIQ does (change in shares times the earlier session's NAV), and completes ETFIQ's one-day, week and month totals, categories, desks, segments, top movers and history (`fallback_fill.py`). Nothing is fetched when none is late.
+2. **Yahoo Finance** (`YahooSource`): any tracked fund, but only from dated share counts. In December 2026 Yahoo returned none for ETFs, and its net assets were the last month-end figure, so it is refused and the fund stays stale. It starts working by itself if Yahoo ever dates its counts.
+
+A source is trusted only after it reproduces ETFIQ: State Street must match ETFIQ's own week and month totals for the issuer within 1% of the money moved, and every tracked fund's last five ETFIQ sessions. Days that look like a split, or a flow of 90% of assets or more (ETFIQ holds those), give no flow. NAV, shares and net assets are read for the arithmetic and never published.
+
+What a filled edition shows: `meta.fallbacks` names the source, its fund count and the sessions filled; a filled fund has `data_source`, no round trip and no unusual rank (ETFIQ's to flag); `headline.lead` is null because ETFIQ's sentence states its own total; and `coverage_assets_pct` is restated for the 1D headline and null for 1D categories and desks.
+
+No source replaces ETFIQ itself: if its files are down or change format, the run fails and the last good edition stays.
+
+**Testing it.** Run the workflow with `mode=test-fallbacks` (or `python etffundflows/check_fallbacks.py`): it pulls from all three sources, rebuilds the last three sessions of every tracked State Street fund and compares them with what ETFIQ published, runs today's edition, and checks that a run with SPY behind and State Street switched off refuses to write. `--disable-source state_street` does the last part for a local run. `tests/test_etf_fallbacks.py` covers the arithmetic: a complete edition with State Street removed must come back unchanged.
 
 ## Dates and coverage
 
@@ -54,7 +72,8 @@ A configured segment or barometer ticker the source no longer has is listed in `
   "meta": {"as_of": "2026-11-25",            // ETFIQ flow date D
            "order_date": "2026-11-24",       // NYSE session before D: when the orders were struck
            "generated_at", "schema_version": 3, "etfiq_schema_versions": {...},   // 3: totals leave round trips out of flow_usd
-           "warnings": ["segment not in aggregates.json: ...", "barometer ticker has no row in the edition: BITB"]},
+           "warnings": ["segment not in aggregates.json: ...", "barometer ticker has no row in the edition: BITB"],
+           "fallbacks": [{"source": "State Street", "url", "funds": 173, "sessions": ["2026-12-24"]}]},   // [] when every figure is ETFIQ's
 
   "headline": {
     "as_of", "order_date",
@@ -121,7 +140,7 @@ A configured segment or barometer ticker the source no longer has is listed in `
   //                                      "flow_usd", "round_trip_usd", "flow_pct"} | null},    // from the fund file
   //            "streak": {"side", "days", "sessions", "from", "to", "flow_usd"} | null,   // current run, any length
   //            "unusual": {"day" | "week": {"rank", "of", "side"} | null} | null,
-  //            "fund_file": bool, "page"}
+  //            "fund_file": bool, "data_source": "ETFIQ" | "State Street" | "Yahoo Finance", "page"}
 
   "crypto": {"label": "Covers IBIT, ETHA, BITB only; excludes FBTC, GBTC, ...",
              "excluded": ["FBTC", ...],
@@ -135,7 +154,7 @@ A configured segment or barometer ticker the source no longer has is listed in `
 ```jsonc
 {
   "_README", "source", "cite",
-  "meta": {"as_of", "generated_at", "schema_version": 3},
+  "meta": {"as_of", "generated_at", "schema_version": 3, "fallbacks"},
   "coverage_change": {"capture_from": "2026-10-01", "note"},
   "daily":   [{"date", "flow_usd", "round_trip_usd" | null, "funds" | null}],    // last 250 flow dates
   "weekly":  [{"week_start", "flow_usd", "round_trip_usd", "funds"}],            // ETFIQ's 53 weeks
@@ -176,4 +195,4 @@ cd etffundflows
 python fetch_etf_fund_flows.py --output-dir /tmp/etf-flows --max-fund-files 2
 ```
 
-`--max-fund-files` caps the per-fund requests for a quick check (about six requests in all); the other barometer funds then show `fund_file: false`. Without `--published` a run does not skip an edition that is already published. `--allow-lagging` (not allowed with `--published`) also writes while per-fund files still trail the edition; the workflow's manual test mode runs with it, and without `--published`, so its artifact has output. No API key is needed. Never copy local output into deanfi-data by hand.
+`--max-fund-files` caps the per-fund requests for a quick check (about six requests in all); the other barometer funds then show `fund_file: false`. Without `--published` a run does not skip an edition that is already published. `--allow-lagging` (not allowed with `--published`) also writes while funds are still behind the edition; the workflow's manual test mode runs with it, and without `--published`, so its artifact has output. No API key is needed. Never copy local output into deanfi-data by hand.
