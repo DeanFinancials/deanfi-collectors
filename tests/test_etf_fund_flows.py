@@ -5,7 +5,10 @@ Fixtures in tests/fixtures/etfiq/ are trimmed cuts of real ETFIQ files (edition
 issuer-published value in them (net assets, assets) is synthetic: the field
 names stay so the tests can show those fields never reach an output, but the
 numbers are made up (9/8/7/6 followed by zeros and a counter). Flows are
-ETFIQ's. No network: the client is faked.
+ETFIQ's. The cut predates ETFIQ's schema change of 2026-12-24 (daily 2, the rest
+4), so its totals are restated by ETFIQ's published rule: round trips leave
+`flow` and are named in `roundTrips`; percentages and the lead are as first
+published. No network: the client is faked.
 """
 from __future__ import annotations
 
@@ -233,6 +236,26 @@ def test_headline_windows_and_coverage(docs, cfg):
     assert "about 58%" in cov["statement"] and "Vanguard" in cov["statement"]
 
 
+def test_totals_leave_round_trips_out_and_show_them(docs, cfg):
+    """ETFIQ schemaVersion 4: a total's flow excludes round trips; roundTrips names them."""
+    out, hist = build(docs, cfg), build_hist(docs, cfg)
+    assert out["meta"]["schema_version"] == hist["meta"]["schema_version"] == 3
+    agg, allg = docs["aggregates.json"], docs["series.json"]["groups"]["all"]["all"]
+    stocks = next(r for r in out["categories"] if r["id"] == "Stocks")
+    checked = 0
+    for got, src in [(out["headline"]["windows"], agg["net"]),
+                     (stocks["windows"], agg["groups"]["category"]["Stocks"])]:
+        for k in ("1D", "1W", "1M"):
+            assert got[k]["flow_usd"] == src[k]["flow"]
+            assert got[k]["round_trip_usd"] == src[k]["roundTrips"]
+            assert got[k]["flow_usd"] + got[k]["round_trip_usd"] == src[k]["flowWithRoundTrips"]
+            checked += bool(src[k]["roundTrips"])
+    assert checked  # some fixture windows do carry round trips
+    for rows, key in ((hist["weekly"], "weekly"), (hist["monthly"], "monthly")):
+        assert [r["flow_usd"] for r in rows] == allg[key]
+        assert [r["round_trip_usd"] for r in rows] == allg[f"{key}RoundTrips"]
+
+
 @pytest.mark.parametrize("as_of, order", [
     ("2026-11-25", "2026-11-24"),
     ("2026-11-27", "2026-11-25"),  # Thanksgiving (Nov 26) is not a session
@@ -426,9 +449,9 @@ def test_failed_fetch_exits_nonzero_and_keeps_good_file(monkeypatch, tmp_path, d
     lambda d: d["index.json"].update(coverage={}),
     lambda d: d["daily/latest.json"].update(total={}),
     lambda d: d["series.json"]["groups"]["all"]["all"]["cum"].__setitem__(-1, None),
-    lambda d: d["aggregates.json"].update(schemaVersion=4),
-    lambda d: d["daily/latest.json"].update(schemaVersion=2),
-    lambda d: d["funds/ibit.json"].update(schemaVersion=4),
+    lambda d: d["aggregates.json"].update(schemaVersion=5),
+    lambda d: d["daily/latest.json"].update(schemaVersion=1),
+    lambda d: d["funds/ibit.json"].update(schemaVersion=5),
     # under half the daily-covered funds have an ok row
     lambda d: [f.update(status="held", flowUsd=None) for f in d["daily/latest.json"]["funds"]
                if f["ticker"] not in ("SPY", "QQQ", "IVV")],
@@ -441,12 +464,16 @@ def test_failed_fetch_exits_nonzero_and_keeps_good_file(monkeypatch, tmp_path, d
     lambda d: d["aggregates.json"]["net"]["1D"].update(flow=float("nan")),
     # not checked by validation; the strict serializer refuses it before anything is written
     lambda d: d["aggregates.json"]["groups"]["category"]["Stocks"]["1D"].update(flow=float("inf")),
+    # the field names before schemaVersion 4: a renamed round trip must not publish as null
+    lambda d: d["aggregates.json"]["net"]["1W"].update(heartbeat=d["aggregates.json"]["net"]["1W"].pop("roundTrips")),
+    lambda d: d["series.json"]["groups"]["all"]["all"].pop("weeklyRoundTrips"),
 ], ids=["no-funds", "no-asof", "no-ok-rows", "series-mismatch", "aggregates-missing-key",
         "net-empty", "net-window-null-flow", "net-window-renamed", "windows-missing-1W", "groups-empty",
         "groups-list", "segments-empty", "top-empty", "top-side-empty", "index-funds-empty",
         "coverage-empty", "total-empty", "series-null", "aggregates-schema", "latest-schema",
         "fund-file-schema", "few-ok-rows", "repeated-ok-rows-string-flow", "weekly-missing",
-        "months-missing", "monthly-misaligned", "nan-headline", "inf-category"])
+        "months-missing", "monthly-misaligned", "nan-headline", "inf-category",
+        "net-round-trips-renamed", "weekly-round-trips-missing"])
 def test_empty_or_malformed_source_exits_nonzero_and_keeps_good_file(monkeypatch, tmp_path, docs, mutate):
     mutate(docs)
     code, unchanged = _run_main(monkeypatch, tmp_path, FakeClient(docs))

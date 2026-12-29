@@ -45,8 +45,14 @@ WINDOWS = ("1D", "1W", "1M")
 
 # ETFIQ schemaVersion each file was built against. A change fails the run
 # with a clear message instead of publishing a misread file.
-EXPECTED_SCHEMA = {"daily/latest.json": 1, "aggregates.json": 3, "index.json": 3,
-                   "series.json": 3, "funds": 3}
+# From these versions (Dec 24, 2026) ETFIQ's market, category, desk, segment and
+# series totals leave round trips out of `flow` and name them in `roundTrips`; a
+# single fund's `flow` still includes them, named in `heartbeat`.
+EXPECTED_SCHEMA = {"daily/latest.json": 2, "aggregates.json": 4, "index.json": 4,
+                   "series.json": 4, "funds": 4}
+
+# schema_version of the files written here. 3: totals leave round trips out of flow_usd.
+OUTPUT_SCHEMA_VERSION = 3
 
 # Any output field name matching this is issuer-published data (or derived
 # from it) and must never be stored. Checked on every payload before writing.
@@ -213,13 +219,16 @@ def _span(spans: dict, key: str) -> dict:
 
 
 def _window(e: Optional[dict], span: dict) -> Optional[dict]:
-    """One group/total window from aggregates.json, licensed fields only. Missing stays None."""
+    """One group/total window from aggregates.json, licensed fields only. Missing stays None.
+
+    flow leaves round trips out; roundTrips is the amount left out.
+    """
     if not isinstance(e, dict):
         return None
     return {
         **span,
         "flow_usd": e.get("flow"),
-        "round_trip_usd": e.get("heartbeat"),
+        "round_trip_usd": e.get("roundTrips"),
         "funds_with_flow": e.get("withFlow"),
         "funds_complete": e.get("complete"),
         "funds_total": e.get("funds"),
@@ -308,6 +317,7 @@ def validate_core(latest: dict, aggregates: dict, index: dict, series: dict) -> 
     for k in WINDOWS:
         _require(isinstance(net.get(k), dict) and _num(net[k].get("flow")),
                  f"aggregates.json: net.{k}.flow is not a number")
+        _require(_num(net[k].get("roundTrips")), f"aggregates.json: net.{k}.roundTrips is not a number")
     groups = aggregates.get("groups")
     _require(isinstance(groups, dict), "aggregates.json: groups is not an object")
     for kind in ("category", "desk", "segment"):
@@ -332,8 +342,8 @@ def validate_core(latest: dict, aggregates: dict, index: dict, series: dict) -> 
     _require(isinstance(days, list) and days and isinstance(cum, list) and len(days) == len(cum),
              "series.json: days and groups.all.all.cum differ in length")
     _require(all(_num(c) for c in cum), "series.json: groups.all.all.cum has a non-number")
-    for dates_key, keys in (("weeks", ("weekly", "weeklyFunds", "weeklyHeartbeat")),
-                            ("months", ("monthly", "monthlyFunds", "monthlyHeartbeat"))):
+    for dates_key, keys in (("weeks", ("weekly", "weeklyFunds", "weeklyRoundTrips")),
+                            ("months", ("monthly", "monthlyFunds", "monthlyRoundTrips"))):
         dates = series.get(dates_key)
         _require(isinstance(dates, list) and dates, f"series.json: {dates_key} is missing or empty")
         for k in keys:
@@ -754,9 +764,12 @@ LATEST_README = {
              "'spans-sessions' or 'held' have no one-day flow.",
     "flow_pct": "Flow as a percentage of the fund's or group's assets at the window's start, as "
                 "ETFIQ publishes it; absent where ETFIQ has none.",
-    "round_trips": "round_trip_usd is the part of a flow ETFIQ flags as a creation reversed within "
-                   "days (e.g. index rebalances). Top movers keep ETFIQ's order (flow net of round "
-                   "trips) and leave out a fund whose round trip is at least half its flow.",
+    "round_trips": "round_trip_usd is money ETFIQ flags as a creation reversed within days (e.g. index "
+                   "rebalances). Totals (headline, categories, desks, rotation) leave it out of "
+                   "flow_usd; a single fund's flow_usd includes it. Editions before 2026-12-24 "
+                   "(meta.schema_version 2) included it in totals too. Top movers keep ETFIQ's order "
+                   "(flow net of round trips) and leave out a fund whose round trip is at least half "
+                   "its flow.",
     "licence": "ETFIQ-computed numbers, republished with attribution under https://etfiq.com/license/. "
                "Issuer NAV, shares outstanding and net assets are not included.",
     "fields_doc": "deanfi-collectors etffundflows/README.md",
@@ -767,6 +780,9 @@ HISTORY_README = {
     "description": "Daily, weekly and monthly totals of ETFIQ's covered ETF flows, for charts.",
     "daily": "flow_usd per flow date. Includes counts that span several sessions on the day they "
              "land, so it can differ from the latest file's 1D headline, which leaves them out.",
+    "round_trips": "Daily, weekly and monthly flow_usd leave out round trips (creations reversed "
+                   "within days); round_trip_usd is the amount left out. ETFIQ restated its past "
+                   "totals this way on 2026-12-24.",
     "coverage_change": "Before coverage_change.capture_from only funds with issuer history files "
                        "(about 720-760) are counted; after it about 2,700-3,100. Weekly and monthly "
                        "'funds' show the count.",
@@ -801,7 +817,7 @@ def build_latest(latest: dict, aggregates: dict, index: dict, fund_files: Dict[s
             "as_of": as_of,
             "order_date": order_date,
             "generated_at": generated_at,
-            "schema_version": 2,
+            "schema_version": OUTPUT_SCHEMA_VERSION,
             "etfiq_schema_versions": {"daily": latest.get("schemaVersion"),
                                       "aggregates": aggregates.get("schemaVersion"),
                                       "index": index.get("schemaVersion")},
@@ -839,12 +855,12 @@ def build_history(series: dict, aggregates: dict, index: dict, fund_files: Dict[
               "funds": tl[d][3] if d in tl else None}
              for d, f in list(zip(days, daily_flow))[-n:]]
 
-    def series_rows(dates_key, key_name, vals, funds, hb):
+    def series_rows(dates_key, key_name, vals, funds, rt):
         dates = series.get(dates_key) or []
-        vals, funds, hb = allg.get(vals) or [], allg.get(funds) or [], allg.get(hb) or []
+        vals, funds, rt = allg.get(vals) or [], allg.get(funds) or [], allg.get(rt) or []
         _require(len(dates) == len(vals), f"series.json: {dates_key} and values differ in length")
         return [{key_name: d, "flow_usd": vals[i],
-                 "round_trip_usd": hb[i] if i < len(hb) else None,
+                 "round_trip_usd": rt[i] if i < len(rt) else None,
                  "funds": funds[i] if i < len(funds) else None} for i, d in enumerate(dates)]
 
     capture = next((s for s in index.get("sources") or [] if s.get("id") == "capture"), {})
@@ -866,12 +882,12 @@ def build_history(series: dict, aggregates: dict, index: dict, fund_files: Dict[
                  "etfiq_fields": "every flow, round trip and fund count",
                  "derived_fields": "daily[].flow_usd is the step between consecutive points of "
                                    "ETFIQ's running total (series.json groups.all.all.cum)"},
-        "meta": {"as_of": as_of, "generated_at": generated_at, "schema_version": 2},
+        "meta": {"as_of": as_of, "generated_at": generated_at, "schema_version": OUTPUT_SCHEMA_VERSION},
         "coverage_change": {"capture_from": capture.get("from"),
                             "note": "Before this date only funds with issuer history files are counted."},
         "daily": daily,
-        "weekly": series_rows("weeks", "week_start", "weekly", "weeklyFunds", "weeklyHeartbeat"),
-        "monthly": series_rows("months", "month", "monthly", "monthlyFunds", "monthlyHeartbeat"),
+        "weekly": series_rows("weeks", "week_start", "weekly", "weeklyFunds", "weeklyRoundTrips"),
+        "monthly": series_rows("months", "month", "monthly", "monthlyFunds", "monthlyRoundTrips"),
         "barometer": barometer,
         "barometer_pages": pages,
     }

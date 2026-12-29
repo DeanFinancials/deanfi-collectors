@@ -19,8 +19,8 @@ Requests go out at most about one per second, with a 30-second timeout and the g
 
 The run exits 1 before writing anything when:
 
-- a core file fails to fetch or parse, or any ETFIQ file's `schemaVersion` differs from the one pinned in `EXPECTED_SCHEMA` (daily 1, aggregates 3, index 3, series 3, per-fund 3);
-- a part the outputs are built from is missing or thin: `total.flowUsd`, `windows` and `net` for each of 1D/1W/1M, non-empty `groups.category`/`desk`/`segment`, non-empty top inflows and outflows for 1D and 1W, non-empty `index.funds` and `coverage.daily`, a non-number in `series.json`'s running total, or weekly/monthly arrays that are missing or not aligned with their dates;
+- a core file fails to fetch or parse, or any ETFIQ file's `schemaVersion` differs from the one pinned in `EXPECTED_SCHEMA` (daily 2, aggregates 4, index 4, series 4, per-fund 4);
+- a part the outputs are built from is missing or thin: `total.flowUsd`, `windows` and `net` (flow and round trips) for each of 1D/1W/1M, non-empty `groups.category`/`desk`/`segment`, non-empty top inflows and outflows for 1D and 1W, non-empty `index.funds` and `coverage.daily`, a non-number in `series.json`'s running total, or weekly/monthly arrays that are missing or not aligned with their dates;
 - fewer than 50% of the funds `index.json` marks daily-covered appear as distinct `ok` rows with a finite numeric flow, or fewer than 80% of the wanted per-fund files are usable: a file counts only when its ticker and `asOf` match the request and its `windows`, `daily`, `streak` and `unusual` are well formed (nulls allowed) (`shared/fetch_guard.py` also stops a run with none);
 - ETFIQ's `latest.asOf` is more than 3 NYSE sessions behind the last completed session (`MAX_SOURCE_LAG_SESSIONS`; a grace for ETFIQ's own lag). This fires with `::error::` even when there is nothing new to write, so a frozen source cannot hide behind the no-change skip;
 - an output lacks an etfiq.com `source.url`, a `source.license_url` or a `source.as_of` equal to the edition, or holds NaN or infinity (the JSON writer refuses non-finite numbers; both files are serialized before either is written).
@@ -41,7 +41,7 @@ A configured segment or barometer ticker the source no longer has is listed in `
 - Only `status: "ok"` rows carry a one-day flow. `spans-sessions` (the count covers several sessions) and `held` (held for review) rows keep their status and `why`, with null flows. A daily-covered fund with no row in the edition has `status: "not_in_edition"`.
 - Region buckets sum ETFIQ segment flows. `us` holds the U.S. size/style grid plus ETFIQ's sector segments, which are mostly U.S. funds but include a few global sector funds (e.g. IXN). Segments that mix developed and emerging markets or span the globe stay in `regions.unbucketed`.
 - `flow_pct` is ETFIQ's flow over assets at the window's start, only where ETFIQ publishes it.
-- `round_trip_usd` is the part of a flow ETFIQ flags as a creation reversed within days (index rebalances). Top movers keep ETFIQ's order (flow net of round trips), show each fund's `round_trip_usd`, and leave out a fund only when its round trip is at least half its flow (`top_movers.round_trip_exclude_share`).
+- `round_trip_usd` is money ETFIQ flags as a creation reversed within days (index rebalances). In every total (headline, categories, desks, rotation panels, region buckets, history daily/weekly/monthly) `flow_usd` and `flow_pct` leave it out, so `flow_usd + round_trip_usd` is the flow with round trips; a single fund's `flow_usd` (movers, barometer, crypto funds) includes it. ETFIQ changed its totals to this on 2026-12-24 (daily `schemaVersion` 2, the other files 4) and restated its history, so `etf_flows_history.json` is on one basis throughout, but `daily/` editions up to 2026-12-23 (`meta.schema_version` 2) still include round trips in their totals. Top movers keep ETFIQ's order (flow net of round trips), show each fund's `round_trip_usd`, and leave out a fund only when its round trip is at least half its flow (`top_movers.round_trip_exclude_share`).
 
 ## Output: `etf_flows_latest.json` (and `daily/YYYY-MM-DD.json`, an identical copy per edition)
 
@@ -53,7 +53,7 @@ A configured segment or barometer ticker the source no longer has is listed in `
            "etfiq_fields": "...", "derived_fields": "..."},
   "meta": {"as_of": "2026-11-25",            // ETFIQ flow date D
            "order_date": "2026-11-24",       // NYSE session before D: when the orders were struck
-           "generated_at", "schema_version": 2, "etfiq_schema_versions": {...},
+           "generated_at", "schema_version": 3, "etfiq_schema_versions": {...},   // 3: totals leave round trips out of flow_usd
            "warnings": ["segment not in aggregates.json: ...", "barometer ticker has no row in the edition: BITB"]},
 
   "headline": {
@@ -135,7 +135,7 @@ A configured segment or barometer ticker the source no longer has is listed in `
 ```jsonc
 {
   "_README", "source", "cite",
-  "meta": {"as_of", "generated_at", "schema_version": 2},
+  "meta": {"as_of", "generated_at", "schema_version": 3},
   "coverage_change": {"capture_from": "2026-10-01", "note"},
   "daily":   [{"date", "flow_usd", "round_trip_usd" | null, "funds" | null}],    // last 250 flow dates
   "weekly":  [{"week_start", "flow_usd", "round_trip_usd", "funds"}],            // ETFIQ's 53 weeks
