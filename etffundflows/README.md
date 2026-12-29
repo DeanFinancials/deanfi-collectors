@@ -176,4 +176,4 @@ cd etffundflows
 python fetch_etf_fund_flows.py --output-dir /tmp/etf-flows --max-fund-files 2
 ```
 
-`--max-fund-files` caps the per-fund requests for a quick check (about six requests in all); the other barometer funds then show `fund_file: false`. Without `--published` every run writes; the workflow's manual test mode runs that way so its artifact always has output. No API key is needed. Never copy local output into deanfi-data by hand.
+`--max-fund-files` caps the per-fund requests for a quick check (about six requests in all); the other barometer funds then show `fund_file: false`. Without `--published` a run does not skip an edition that is already published. `--allow-lagging` (not allowed with `--published`) also writes while per-fund files still trail the edition; the workflow's manual test mode runs with it, and without `--published`, so its artifact has output. No API key is needed. Never copy local output into deanfi-data by hand.

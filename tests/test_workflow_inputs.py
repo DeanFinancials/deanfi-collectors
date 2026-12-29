@@ -104,7 +104,7 @@ def test_etf_unknown_mode_is_rejected(tmp_path, mode):
     assert not (tmp_path / "etffundflows" / "pwned").exists()
 
 
-ETF_TEST_CALL = "fetch_etf_fund_flows.py --config ./config.yml"
+ETF_TEST_CALL = "fetch_etf_fund_flows.py --config ./config.yml --allow-lagging"
 
 
 @pytest.mark.parametrize("event,mode,expected", [

@@ -616,6 +616,21 @@ def test_lagging_fund_files_fail_once_published_is_stale(tmp_path, docs, cfg, ca
     assert "::error::" in capsys.readouterr().err
 
 
+def test_allow_lagging_writes_test_output_but_never_a_published_run(tmp_path, docs, cfg, capsys):
+    _lag_fund_files(docs, ["spy", "ivv", "qqq"])
+    out = tmp_path / "out"
+    assert fff.collect(FakeClient(docs), cfg, None, out, allow_lagging=True) == 0
+    assert "::warning::" in capsys.readouterr().out
+    funds = {f["ticker"]: f for f in json.loads((out / "etf_flows_latest.json").read_text())["barometer"]["funds"]}
+    assert funds["SPY"]["fund_file"] is False and funds["IBIT"]["fund_file"] is True
+    with pytest.raises(SystemExit):
+        fff.main(["--published", str(tmp_path / "p.json"), "--allow-lagging"])
+    # failed fetches are not a lag: still under 80%
+    with pytest.raises(fff.SourceError, match="need 80%"):
+        fff.collect(FakeClient(docs, fail={"funds/spy.json", "funds/ivv.json", "funds/qqq.json"}),
+                    cfg, None, tmp_path / "out2", allow_lagging=True)
+
+
 def test_fund_files_from_a_newer_edition_do_not_count_as_lagging(tmp_path, docs, cfg):
     _lag_fund_files(docs, ["spy", "ivv", "qqq"], as_of="2026-11-26")
     pub = _published(tmp_path / "pub", "2026-11-23")

@@ -921,8 +921,12 @@ def check_attribution(name: str, payload: dict, as_of: str) -> None:
 
 
 def collect(client: EtfiqClient, cfg: dict, published: Optional[Path], out_dir: Path,
-            max_fund_files: Optional[int] = None, now: Optional[datetime] = None) -> int:
-    """Fetch, build and write. Returns 0 (written or nothing new); raises SourceError on failure."""
+            max_fund_files: Optional[int] = None, now: Optional[datetime] = None,
+            allow_lagging: bool = False) -> int:
+    """Fetch, build and write. Returns 0 (written or nothing new); raises SourceError on failure.
+
+    allow_lagging is for unpublished test output: it writes although per-fund files trail the edition.
+    """
     latest = client.get_json("daily/latest.json")
     validate_edition(latest)
     as_of = latest["asOf"]
@@ -984,7 +988,11 @@ def collect(client: EtfiqClient, cfg: dict, published: Optional[Path], out_dir: 
                 lagging.append(t)
             print(f"⚠️  funds/{t.lower()}.json not used: {problem}", file=sys.stderr)
     enough = MIN_FUND_FILE_SHARE * len(wanted)
-    if len(fund_files) < enough <= len(fund_files) + len(lagging):
+    short_by_lag = len(fund_files) < enough <= len(fund_files) + len(lagging)
+    if short_by_lag and allow_lagging:
+        print(f"::warning::only {len(fund_files)}/{len(wanted)} per-fund files match edition {as_of}; "
+              "writing test output without the rest, a publishing run would not")
+    elif short_by_lag:
         # Like the companion-file check above: ETFIQ (or an issuer it reads) lags on some
         # funds, and a later run picks up the full set. Fail once the published edition is stale.
         msg = (f"only {len(fund_files)}/{len(wanted)} per-fund files match edition {as_of}; "
@@ -997,7 +1005,7 @@ def collect(client: EtfiqClient, cfg: dict, published: Optional[Path], out_dir: 
         print(f"::warning::{msg}; nothing written")
         return 0
     assert_enough_succeeded(len(fund_files), len(wanted), label="etf fund flows (ETFIQ fund files)")
-    _require(len(fund_files) >= MIN_FUND_FILE_SHARE * len(wanted),
+    _require(len(fund_files) >= enough or (short_by_lag and allow_lagging),
              f"only {len(fund_files)}/{len(wanted)} per-fund files loaded (need {MIN_FUND_FILE_SHARE:.0%})")
 
     warnings = source_warnings(aggregates, index, latest, cfg)
@@ -1034,7 +1042,11 @@ def main(argv: Optional[List[str]] = None) -> int:
     ap.add_argument("--published", help="the published etf_flows_latest.json; an edition not newer "
                                         "than its meta.as_of is skipped")
     ap.add_argument("--max-fund-files", type=int, help="fetch at most this many per-fund files (testing)")
+    ap.add_argument("--allow-lagging", action="store_true",
+                    help="write even when per-fund files trail the edition (test output, never published)")
     args = ap.parse_args(argv)
+    if args.allow_lagging and args.published:
+        ap.error("--allow-lagging is for test output; it cannot be used with --published")
 
     cfg_path = Path(args.config)
     cfg = yaml.safe_load(cfg_path.read_text())
@@ -1044,7 +1056,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                          float(e.get("timeout_seconds", 30)), float(e.get("retry_wait_seconds", 10)))
     try:
         return collect(client, cfg, Path(args.published) if args.published else None, out_dir,
-                       args.max_fund_files)
+                       args.max_fund_files, allow_lagging=args.allow_lagging)
     except SourceError as err:
         print(f"❌ etf fund flows: {err}; nothing written", file=sys.stderr)
         return 1

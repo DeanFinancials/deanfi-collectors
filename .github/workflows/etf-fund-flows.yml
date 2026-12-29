@@ -118,7 +118,8 @@ jobs:
       # failure exits 1 before anything is written, the publish steps are
       # skipped and deanfi-data keeps its last good files. On publishing runs an
       # edition that is not newer than the published etf_flows_latest.json
-      # writes nothing and exits 0; test runs always write, for the artifact.
+      # writes nothing and exits 0; test runs write even while per-fund files trail
+      # the edition (--allow-lagging), for the artifact.
       - name: Generate ETF fund flows
         env:
           EVENT_NAME: ${{ github.event_name }}
@@ -131,7 +132,7 @@ jobs:
             exit 1
           fi
           if [ "$EVENT_NAME" != "schedule" ] && [ "${MODE:-test}" = "test" ]; then
-            python fetch_etf_fund_flows.py --config ./config.yml
+            python fetch_etf_fund_flows.py --config ./config.yml --allow-lagging
           else
             python fetch_etf_fund_flows.py --config ./config.yml \
               --published ../data-cache/etf-fund-flows/etf_flows_latest.json
